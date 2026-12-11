@@ -33,11 +33,13 @@ class HTTPTransport:
         *,
         client: Any = None,
         headers: dict[str, str] | None = None,
+        auth: Any = None,
         validator: Any = None,
     ) -> None:
         self._validator = validator if validator is not None else Validator()
         self.url = url
         self.headers = dict(headers or {})
+        self.auth = auth
         self._client = client
         self._owned = client is None
 
@@ -53,9 +55,14 @@ class HTTPTransport:
         return self._client
 
     async def request(self, message: dict[str, Any]) -> dict[str, Any]:
-        response = await self._ready().post(
-            self.url, json=message, headers=self.headers, follow_redirects=False
-        )
+        post_kwargs: dict[str, Any] = {
+            "json": message,
+            "headers": self.headers,
+            "follow_redirects": False,
+        }
+        if self.auth is not None:
+            post_kwargs["auth"] = self.auth
+        response = await self._ready().post(self.url, **post_kwargs)
         if (
             message.get("method") == "hooks/configuration"
             and response.status_code != 200
@@ -91,9 +98,14 @@ class HTTPTransport:
         return result
 
     async def notify(self, message: dict[str, Any]) -> None:
-        response = await self._ready().post(
-            self.url, json=message, headers=self.headers, follow_redirects=False
-        )
+        post_kwargs: dict[str, Any] = {
+            "json": message,
+            "headers": self.headers,
+            "follow_redirects": False,
+        }
+        if self.auth is not None:
+            post_kwargs["auth"] = self.auth
+        response = await self._ready().post(self.url, **post_kwargs)
         response.raise_for_status()
         # Never parse or grant authority to an observation acknowledgment.
         if response.content:

@@ -724,7 +724,8 @@ class Hooks(BoundaryMixin):
         manifest_metadata: HostManifestMetadata | None = None,
         transport: Any = None,
         resolve_credential: SecretResolver | None = None,
-        auth_provider: AuthProvider | None = None,
+        auth: Any = None,
+        auth_provider: AuthProvider | Any | None = None,
         header_resolver: Any = None,
         max_concurrent_uploads: int = 8,
         inherit_environment: bool = False,
@@ -745,6 +746,7 @@ class Hooks(BoundaryMixin):
             manifest_metadata=manifest_metadata,
             transport=transport,
             resolve_credential=resolve_credential,
+            auth=auth,
             auth_provider=auth_provider,
             header_resolver=header_resolver,
             max_concurrent_uploads=max_concurrent_uploads,
@@ -763,7 +765,8 @@ class Hooks(BoundaryMixin):
         manifest_metadata: HostManifestMetadata | None = None,
         transport: Any = None,
         resolve_credential: SecretResolver | None = None,
-        auth_provider: AuthProvider | None = None,
+        auth: Any = None,
+        auth_provider: AuthProvider | Any | None = None,
         header_resolver: Any = None,
         max_concurrent_uploads: int = 8,
         inherit_environment: bool = False,
@@ -834,6 +837,7 @@ class Hooks(BoundaryMixin):
         self.capabilities = deepcopy(declarations)
         from .auth import EnvironmentAuthProvider
 
+        self._auth = auth
         self._auth_provider = (
             auth_provider
             if auth_provider is not None
@@ -993,8 +997,14 @@ class Hooks(BoundaryMixin):
             return any("subscriptions" not in b for b in self.config["hooks"])
         return self._retry_due()
 
+    def _auth_for(self, backend: dict[str, Any]) -> Any:
+        if isinstance(self._auth, dict):
+            return self._auth.get(backend["id"])
+        return self._auth
+
     def _transport_for(self, backend: dict[str, Any]) -> Any:
         """The event transport for a backend; a created one is owned."""
+        backend_auth = self._auth_for(backend)
         if self._injected is not None:
             transport = (
                 self._injected[backend["id"]]
@@ -1006,7 +1016,7 @@ class Hooks(BoundaryMixin):
             config = backend["transport"]
             if (
                 config["type"] == "http"
-                and config.get("headers")
+                and (config.get("headers") or backend_auth is not None)
                 and isinstance(transport, HTTPTransport)
             ):
                 from .auth import AuthenticatedHTTPTransport
@@ -1025,6 +1035,7 @@ class Hooks(BoundaryMixin):
                     ),
                     client=transport._ready(),
                     headers=transport.headers,
+                    auth=backend_auth if backend_auth is not None else transport.auth,
                     auth_provider=getattr(
                         transport, "auth_provider", self._auth_provider
                     ),
@@ -1052,6 +1063,7 @@ class Hooks(BoundaryMixin):
                 config["url"],
                 backend=backend,
                 resolve_credential=self._resolve_credential,
+                auth=backend_auth,
                 auth_provider=self._auth_provider,
                 header_resolver=self._header_resolver,
                 validator=self.validator,
@@ -1069,7 +1081,7 @@ class Hooks(BoundaryMixin):
         """The host prepare generation for a backend's HTTP event endpoint.
 
         None when the backend is not HTTP or its auth provider does not report
-        prepares (see `ManagedOAuthProvider.prepared_generation`).
+        prepare generations.
         """
         config = backend["transport"]
         if config["type"] != "http":

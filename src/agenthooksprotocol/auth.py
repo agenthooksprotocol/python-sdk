@@ -6,11 +6,13 @@ import inspect
 import json
 import os
 import re
+import sys
 from typing import Any, Literal, Protocol, TYPE_CHECKING, TypeAlias
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 
 if TYPE_CHECKING:
     from .generated import ContentUploadReceipt
+    from .oauth import BearerAuth as BearerAuth
 from uuid import uuid4
 
 import anyio
@@ -107,9 +109,6 @@ class AuthenticationFailure(ProtocolError):
             )
             else ()
         )
-        # Set by ManagedOAuthProvider.complete on every error it raises: True
-        # when the login named by the callback's state no longer exists.
-        self.login_ended: bool | None = None
 
 
 SecretResolver: TypeAlias = Callable[[str], str | None | Awaitable[str | None]]
@@ -209,8 +208,38 @@ def _validate_binding(binding: dict[str, Any] | None) -> None:
     raise AuthenticationFailure(code="unsupported_binding")
 
 
+def _is_httpx_auth(obj: Any) -> bool:
+    if obj is None:
+        return False
+    httpx_mod = sys.modules.get("httpx")
+    if httpx_mod is None:
+        return False
+    return isinstance(obj, httpx_mod.Auth)
+
+
+def _insufficient_scope(headers: Mapping[str, str]) -> bool:
+    www_auth = ""
+    for key, value in headers.items():
+        if key.lower() == "www-authenticate":
+            www_auth = value
+            break
+    if not www_auth:
+        return False
+    match = re.search(r"(?:^|,)\s*Bearer(?:\s+|$)", www_auth, re.IGNORECASE)
+    if match is None:
+        return False
+    remainder = www_auth[match.end() :]
+    return (
+        re.search(
+            r'\berror\s*=\s*(?:"insufficient_scope"|insufficient_scope)(?:[\s,]|$)',
+            remainder,
+        )
+        is not None
+    )
+
+
 class AuthenticatedHTTPTransport(HTTPTransport):
-    """One provider, independent endpoint bindings, no hidden auth workers.
+    """One provider or httpx.Auth, independent endpoint bindings, no hidden auth workers.
 
     Provider and injected client lifecycle belong to the harness. Client default
     headers, cookies, auth and redirects are not inherited. A challenged
@@ -223,14 +252,17 @@ class AuthenticatedHTTPTransport(HTTPTransport):
         url: str,
         *,
         backend: dict[str, Any],
-        auth_provider: AuthProvider | None = None,
+        auth: Any = None,
+        auth_provider: AuthProvider | Any | None = None,
         client: Any = None,
         headers: dict[str, str] | None = None,
         validator: Any = None,
         header_resolver: Any = None,
         resolve_credential: SecretResolver | None = None,
     ) -> None:
-        super().__init__(url, client=client, headers=headers, validator=validator)
+        super().__init__(
+            url, client=client, headers=headers, auth=auth, validator=validator
+        )
         self.backend = deepcopy(backend)
         self.header_resolver = header_resolver
         self.resolve_credential = resolve_credential
@@ -238,11 +270,28 @@ class AuthenticatedHTTPTransport(HTTPTransport):
         self._registration_headers = validate_headers(
             self.backend.get("transport", {}).get("headers", {})
         )
-        self.auth_provider = (
-            auth_provider if auth_provider is not None else EnvironmentAuthProvider()
-        )
+        if auth is not None:
+            self._httpx_auth: Any = auth
+            self.auth_provider: AuthProvider = (
+                auth_provider
+                if auth_provider is not None and not _is_httpx_auth(auth_provider)
+                else EnvironmentAuthProvider(resolve_credential=resolve_credential)
+            )
+        elif _is_httpx_auth(auth_provider):
+            self._httpx_auth = auth_provider
+            self.auth_provider = EnvironmentAuthProvider(
+                resolve_credential=resolve_credential
+            )
+        else:
+            self._httpx_auth = None
+            self.auth_provider = (
+                auth_provider
+                if auth_provider is not None
+                else EnvironmentAuthProvider(resolve_credential=resolve_credential)
+            )
         if (
-            "authorization" not in self._registration_headers
+            self._httpx_auth is None
+            and "authorization" not in self._registration_headers
             and "authorization" not in self.headers
         ):
             _validate_binding(self.backend.get("authentication"))
@@ -293,6 +342,26 @@ class AuthenticatedHTTPTransport(HTTPTransport):
         explicit_auth = (
             "authorization" in resolved or "authorization" in request.headers
         )
+        if (
+            not explicit_auth
+            and self._httpx_auth is not None
+            and (purpose == "event" or binding is not None)
+        ):
+            request.headers.pop("Authorization", None)
+            request.headers.update(httpx.Headers(resolved, encoding="latin-1"))
+            request.headers.encoding = "latin-1"
+            try:
+                return await self._ready().send(
+                    request, auth=self._httpx_auth, follow_redirects=False
+                )
+            except httpx.TimeoutException:
+                raise TimeoutError("HTTP delivery timed out") from None
+            except ProtocolError:
+                raise
+            except OperationCancelledError:
+                raise
+            except Exception:
+                raise TransportFailure("HTTP delivery failed") from None
         if not explicit_auth:
             _validate_binding(binding)
         with anyio.CancelScope() as cancellation:
@@ -325,7 +394,7 @@ class AuthenticatedHTTPTransport(HTTPTransport):
             if explicit_auth or response.status_code not in (401, 403):
                 return response
             challenges = response.headers.get("www-authenticate", "")
-            if response.status_code == 403 and not insufficient_scope(response.headers):
+            if response.status_code == 403 and not _insufficient_scope(response.headers):
                 # Only one Bearer insufficient_scope challenge makes a 403 an
                 # auth challenge (the provider validates its scope); any
                 # other 403 is an operational failure for the caller.
@@ -366,7 +435,7 @@ class AuthenticatedHTTPTransport(HTTPTransport):
             except Exception:
                 raise TransportFailure("HTTP delivery failed") from None
             if final.status_code == 401 or (
-                final.status_code == 403 and insufficient_scope(final.headers)
+                final.status_code == 403 and _insufficient_scope(final.headers)
             ):
                 # A second rejection is an operational failure; the provider
                 # still handles it (no replay). A plain 403 is classified by
@@ -507,15 +576,9 @@ class AuthenticatedHTTPTransport(HTTPTransport):
             raise ProtocolError("Malformed HTTP upload response") from None
 
 
-# Kept separate from the transport implementation; all public providers above
-# retain their existing entry points and lifecycle ownership.
-from ._auth_challenge import insufficient_scope  # noqa: E402
-from ._auth_routing import (  # noqa: E402
-    AuthTarget as AuthTarget,
-    BearerBinding as BearerBinding,
-    OAuthBinding as OAuthBinding,
-    NormalizedBinding as NormalizedBinding,
-    BearerAuthProvider as BearerAuthProvider,
-    RoutingAuthProvider as RoutingAuthProvider,
-    normalize_auth_target as normalize_auth_target,
-)
+def __getattr__(name: str) -> Any:
+    if name == "BearerAuth":
+        from .oauth import BearerAuth
+
+        return BearerAuth
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

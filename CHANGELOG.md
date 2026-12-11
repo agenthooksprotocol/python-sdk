@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.16.0](https://github.com/agenthooksprotocol/python-sdk/compare/v0.15.0...v0.16.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **oauth:** align client and server OAuth with MCP SDK ([#62](https://github.com/agenthooksprotocol/python-sdk/issues/62))
+
+### Features
+
+* **oauth:** align client and server OAuth with MCP SDK ([#62](https://github.com/agenthooksprotocol/python-sdk/issues/62)) ([1b6b3b6](https://github.com/agenthooksprotocol/python-sdk/commit/1b6b3b6359cb458fab6dd0166f58b2c34dd39e69))
+
 ## [0.15.0](https://github.com/agenthooksprotocol/python-sdk/compare/v0.14.0...v0.15.0) (2026-11-22)
 
 

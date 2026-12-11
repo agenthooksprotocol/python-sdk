@@ -895,9 +895,7 @@ class ConfigurationRetryTests(unittest.TestCase):
 
     def test_401_diagnostic_carries_auth_code(self):
         async def run():
-            from test_managed_oauth_runtime import RESOURCE
-
-            async with managed_backend() as (hooks, events, _, _):
+            async with managed_backend() as (hooks, events, _):
                 [diagnostic] = hooks.configuration_diagnostics
                 self.assertEqual(
                     diagnostic,
@@ -912,7 +910,7 @@ class ConfigurationRetryTests(unittest.TestCase):
                 )
                 self.assertEqual([r.status_code for r in events.responses], [401])
                 encoded = json.dumps(hooks.configuration_diagnostics)
-                for secret in ("Bearer", "access", "secret", RESOURCE, "WWW"):
+                for secret in ("Bearer", "access", "secret", POLICY_URL, "WWW"):
                     self.assertNotIn(secret, encoded)
             # Cancellation propagates and emits no diagnostic.
             hooks = client(
@@ -930,23 +928,12 @@ class ConfigurationRetryTests(unittest.TestCase):
 
     def test_unavailable_retried_after_prepare(self):
         async def run():
-            from urllib.parse import parse_qs, urlencode, urlsplit
-            from agenthooksprotocol.oauth import OperationBudget
-
-            async with managed_backend() as (hooks, events, managed, target):
+            async with managed_backend() as (hooks, events, provider):
                 self.assertEqual(hooks.config["hooks"], [])
-                login = await managed.prepare(target, OperationBudget.after(5))
-                # A pending login is not a successful prepare.
+                # Before prepare completes, the backend is still skipped.
                 await admit(hooks, tool_input("before-login"))
                 self.assertEqual(len(events.discoveries), 1)
-                state = parse_qs(urlsplit(login.authorization_url).query)["state"][0]
-                await managed.complete(
-                    target,
-                    login,
-                    "https://host.test/callback?"
-                    + urlencode({"state": state, "code": "valid"}),
-                    OperationBudget.after(5),
-                )
+                provider.complete_login("valid-token")
                 # No backoff elapsed: the prepare alone makes it eligible.
                 # The re-attempt runs in the background; this event keeps the
                 # current routes and is not replayed.
@@ -1729,38 +1716,44 @@ class _Events:
 
 @asynccontextmanager
 async def managed_backend():
-    """Hooks over a managed-OAuth HTTP backend that has no usable grant."""
+    """Hooks over an HTTP backend whose auth provider requires login until prepared."""
     import httpx
-    from test_managed_oauth_runtime import Network, Policy, RESOURCE, Store
     from agenthooksprotocol.auth import (
         AuthenticatedHTTPTransport,
-        AuthTarget,
-        RoutingAuthProvider,
+        AuthenticationFailure,
+        BearerCredential,
     )
-    from agenthooksprotocol.oauth import ManagedOAuthProvider
 
-    network, store = Network(), Store()
-    managed = ManagedOAuthProvider(
-        network=network,
-        policy=Policy("authorization_code_pkce"),
-        store=store,
-        namespace="tenant",
-    )
-    router = RoutingAuthProvider(discover=managed, oauth=managed, namespace="tenant")
+    class _InteractiveAuthProvider(PreparingProvider):
+        def __init__(self):
+            super().__init__()
+            self._token = None
+
+        def complete_login(self, token: str) -> None:
+            self._token = token
+            self.prepared("org.example.backend", POLICY_URL)
+
+        async def credential(self, context):
+            if self._token is None:
+                return None
+            return BearerCredential(self._token)
+
+        async def challenge(self, context, challenge):
+            if self._token is None:
+                raise AuthenticationFailure(code="interaction_required")
+            return BearerCredential(self._token)
+
+    provider = _InteractiveAuthProvider()
     value = registration()
     backend = value["hooks"][0]
     backend["id"] = "org.example.backend"
-    backend["transport"] = {"type": "http", "url": RESOURCE}
+    backend["transport"] = {"type": "http", "url": POLICY_URL}
     events = _Events()
-    target = AuthTarget("tenant", "org.example.backend", RESOURCE, "event", None)
     async with httpx.AsyncClient(transport=httpx.MockTransport(events.handle)) as http:
         transport = AuthenticatedHTTPTransport(
-            RESOURCE, backend=backend, client=http, auth_provider=router
+            POLICY_URL, backend=backend, client=http, auth_provider=provider
         )
-        try:
-            async with client(
-                value, transport=transport, auth_provider=router
-            ) as hooks:
-                yield hooks, events, managed, target
-        finally:
-            await network.client.aclose()
+        async with client(
+            value, transport=transport, auth_provider=provider
+        ) as hooks:
+            yield hooks, events, provider

@@ -1,4 +1,4 @@
-"""MCP-aligned OAuth 2.1 client and server primitives (RFC 9728 / RFC 8414 / RFC 7591 / RFC 8707).
+"""MCP-aligned OAuth 2.1 client and server primitives (RFC 9728 / RFC 8414 / RFC 7591 / RFC 8707 / RFC 7523 / RFC 8693).
 
 Requires ``agenthooksprotocol[oauth]`` (``httpx>=0.28,<1``).
 """
@@ -9,6 +9,9 @@ import base64
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from dataclasses import dataclass, field
 import hashlib
+import inspect
+import ipaddress
+import json
 import re
 import secrets
 import time
@@ -38,6 +41,35 @@ class OAuthTokenError(OAuthFlowError):
 
 class OAuthRegistrationError(OAuthFlowError):
     """Raised when dynamic client registration fails."""
+
+
+# ---------------------------------------------------------------------------
+# RFC 7523 / RFC 8693 Constants & Pluggable Auth Types
+# ---------------------------------------------------------------------------
+
+JWT_BEARER_CLIENT_ASSERTION_TYPE = (
+    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+)
+JWT_BEARER_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+TOKEN_EXCHANGE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:token-exchange"
+
+TOKEN_TYPE_ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token"
+TOKEN_TYPE_REFRESH_TOKEN = "urn:ietf:params:oauth:token-type:refresh_token"
+TOKEN_TYPE_ID_TOKEN = "urn:ietf:params:oauth:token-type:id_token"
+TOKEN_TYPE_JWT = "urn:ietf:params:oauth:token-type:jwt"
+TOKEN_TYPE_ID_JAG = "urn:ietf:params:oauth:token-type:id-jag"
+
+JWTAlgorithm = Literal["RS256", "RS384", "RS512", "ES256", "ES384"]
+_SUPPORTED_JWT_ALGORITHMS: frozenset[str] = frozenset(
+    {"RS256", "RS384", "RS512", "ES256", "ES384"}
+)
+
+ClientAuthHandler = Callable[
+    [str, dict[str, str], dict[str, str]],
+    None | Awaitable[None],
+]
+AssertionSigner = Callable[[dict[str, Any]], str | Awaitable[str]]
+TokenProvider = Callable[[], str | Awaitable[str]]
 
 
 @dataclass
@@ -545,6 +577,271 @@ def _validate_prm_resource(server_url: str, prm_resource: str) -> bool:
     return srv_path == res_path or srv_path.startswith(res_path + "/")
 
 
+# ---------------------------------------------------------------------------
+# SSRF / Private-Address Endpoint Guard
+# ---------------------------------------------------------------------------
+
+_BLOCKED_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+_BLOCKED_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("::/128"),
+    ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("fc00::/7"),
+    ipaddress.IPv6Network("fe80::/10"),
+)
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        if _is_blocked_ip(ip.ipv4_mapped):
+            return True
+    if (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_unspecified
+        or ip.is_multicast
+        or ip.is_reserved
+    ):
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in net for net in _BLOCKED_IPV4_NETWORKS)
+    return any(ip in net for net in _BLOCKED_IPV6_NETWORKS)
+
+
+def validate_endpoint_url(
+    url: str, *, allow_private_addresses: bool = False
+) -> str:
+    """Validate an OAuth metadata, registration, authorization, or token endpoint URL.
+
+    Blocks non-HTTPS URLs, loopback hosts (``localhost``, ``127.0.0.0/8``, ``::1``),
+    RFC 1918 private ranges, link-local / cloud metadata addresses (``169.254.0.0/16``,
+    ``fe80::/10``), IPv6 ULA (``fc00::/7``), and IPv4-mapped equivalents unless
+    ``allow_private_addresses=True``.
+    """
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname
+    if not hostname:
+        raise OAuthFlowError(f"Invalid OAuth endpoint URL (missing host): {url!r}")
+    if allow_private_addresses:
+        if scheme not in ("http", "https"):
+            raise OAuthFlowError(
+                f"OAuth endpoint URL must use http or https: {url!r}"
+            )
+        return url
+    if scheme != "https":
+        raise OAuthFlowError(
+            "OAuth endpoint URL must use https "
+            f"(set allow_private_addresses=True for local development): {url!r}"
+        )
+    host_lower = hostname.lower().rstrip(".")
+    if host_lower == "localhost" or host_lower.endswith(".localhost"):
+        raise OAuthFlowError(
+            f"OAuth endpoint URL targets blocked loopback host {hostname!r}: {url!r}"
+        )
+    host_no_zone = host_lower.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(host_no_zone)
+    except ValueError:
+        return url
+    if _is_blocked_ip(ip):
+        raise OAuthFlowError(
+            f"OAuth endpoint URL targets blocked private/local IP {hostname!r}: {url!r}"
+        )
+    return url
+
+
+# ---------------------------------------------------------------------------
+# Compact JWS Signing for private_key_jwt (RFC 7515 / RFC 7518 / RFC 7523)
+# ---------------------------------------------------------------------------
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode_int(value: Any, field_name: str) -> int:
+    if not isinstance(value, str) or not value:
+        raise OAuthFlowError(f"JWK missing base64url field {field_name!r}")
+    padded = value + "=" * (-len(value) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except ValueError as exc:
+        raise OAuthFlowError(f"Invalid base64url in JWK field {field_name!r}") from exc
+    return int.from_bytes(raw, "big")
+
+
+def _sign_jwt_assertion(
+    claims: Mapping[str, Any],
+    *,
+    private_key: str | bytes | Mapping[str, Any],
+    algorithm: JWTAlgorithm,
+    key_id: str | None = None,
+) -> str:
+    if algorithm not in _SUPPORTED_JWT_ALGORITHMS:
+        raise ValueError(
+            f"Unsupported JWT algorithm {algorithm!r}; expected one of {sorted(_SUPPORTED_JWT_ALGORITHMS)}"
+        )
+
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+        from cryptography.hazmat.primitives.asymmetric.utils import (
+            decode_dss_signature,
+        )
+    except ImportError as exc:
+        raise OAuthFlowError(
+            "Signing private_key_jwt assertions with private_key requires "
+            "'cryptography' to be installed, or pass a custom assertion_signer."
+        ) from exc
+
+    jwk_dict: Mapping[str, Any] | None = None
+    pem_bytes: bytes | None = None
+    if isinstance(private_key, Mapping):
+        jwk_dict = private_key
+    elif isinstance(private_key, str):
+        stripped = private_key.lstrip()
+        if stripped.startswith("{"):
+            try:
+                loaded = json.loads(stripped)
+            except ValueError as exc:
+                raise OAuthFlowError("Invalid JWK JSON string") from exc
+            if not isinstance(loaded, Mapping):
+                raise OAuthFlowError("JWK JSON must decode to an object")
+            jwk_dict = loaded
+        else:
+            pem_bytes = private_key.encode("utf-8")
+    else:
+        stripped_b = private_key.lstrip()
+        if stripped_b.startswith(b"{"):
+            try:
+                loaded = json.loads(stripped_b.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise OAuthFlowError("Invalid JWK JSON bytes") from exc
+            if not isinstance(loaded, Mapping):
+                raise OAuthFlowError("JWK JSON must decode to an object")
+            jwk_dict = loaded
+        else:
+            pem_bytes = private_key
+
+    effective_kid = key_id
+    if effective_kid is None and jwk_dict is not None:
+        jwk_kid = jwk_dict.get("kid")
+        if isinstance(jwk_kid, str) and jwk_kid:
+            effective_kid = jwk_kid
+
+    loaded_key: Any
+    if jwk_dict is not None:
+        kty = jwk_dict.get("kty")
+        if kty == "RSA":
+            n = _b64url_decode_int(jwk_dict.get("n"), "n")
+            e = _b64url_decode_int(jwk_dict.get("e"), "e")
+            d = _b64url_decode_int(jwk_dict.get("d"), "d")
+            p = _b64url_decode_int(jwk_dict.get("p"), "p")
+            q = _b64url_decode_int(jwk_dict.get("q"), "q")
+            dp = (
+                _b64url_decode_int(jwk_dict["dp"], "dp")
+                if "dp" in jwk_dict
+                else rsa.rsa_crt_dmp1(d, p)
+            )
+            dq = (
+                _b64url_decode_int(jwk_dict["dq"], "dq")
+                if "dq" in jwk_dict
+                else rsa.rsa_crt_dmq1(d, q)
+            )
+            qi = (
+                _b64url_decode_int(jwk_dict["qi"], "qi")
+                if "qi" in jwk_dict
+                else rsa.rsa_crt_iqmp(p, q)
+            )
+            loaded_key = rsa.RSAPrivateNumbers(
+                p=p,
+                q=q,
+                d=d,
+                dmp1=dp,
+                dmq1=dq,
+                iqmp=qi,
+                public_numbers=rsa.RSAPublicNumbers(e=e, n=n),
+            ).private_key()
+        elif kty == "EC":
+            crv = jwk_dict.get("crv")
+            curve: ec.EllipticCurve
+            if crv == "P-256":
+                curve = ec.SECP256R1()
+            elif crv == "P-384":
+                curve = ec.SECP384R1()
+            else:
+                raise OAuthFlowError(f"Unsupported EC JWK curve {crv!r}")
+            x = _b64url_decode_int(jwk_dict.get("x"), "x")
+            y = _b64url_decode_int(jwk_dict.get("y"), "y")
+            d = _b64url_decode_int(jwk_dict.get("d"), "d")
+            loaded_key = ec.EllipticCurvePrivateNumbers(
+                private_value=d,
+                public_numbers=ec.EllipticCurvePublicNumbers(x=x, y=y, curve=curve),
+            ).private_key()
+        else:
+            raise OAuthFlowError(f"Unsupported JWK key type {kty!r}")
+    else:
+        assert pem_bytes is not None
+        try:
+            loaded_key = serialization.load_pem_private_key(pem_bytes, password=None)
+        except ValueError as exc:
+            raise OAuthFlowError("Failed to load PEM private key") from exc
+
+    header: dict[str, Any] = {"alg": algorithm, "typ": "JWT"}
+    if effective_kid:
+        header["kid"] = effective_kid
+
+    header_b64 = _b64url_encode(
+        json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    payload_b64 = _b64url_encode(
+        json.dumps(dict(claims), separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+
+    hash_alg: hashes.HashAlgorithm
+    if algorithm in ("RS256", "RS384", "RS512"):
+        if not isinstance(loaded_key, rsa.RSAPrivateKey):
+            raise OAuthFlowError(f"Algorithm {algorithm} requires an RSA private key")
+        hash_alg = (
+            hashes.SHA256()
+            if algorithm == "RS256"
+            else (hashes.SHA384() if algorithm == "RS384" else hashes.SHA512())
+        )
+        signature = loaded_key.sign(signing_input, padding.PKCS1v15(), hash_alg)
+    else:
+        if not isinstance(loaded_key, ec.EllipticCurvePrivateKey):
+            raise OAuthFlowError(f"Algorithm {algorithm} requires an EC private key")
+        if algorithm == "ES256":
+            hash_alg = hashes.SHA256()
+            coord_len = 32
+        else:
+            hash_alg = hashes.SHA384()
+            coord_len = 48
+        der_sig = loaded_key.sign(signing_input, ec.ECDSA(hash_alg))
+        r_val, s_val = decode_dss_signature(der_sig)
+        signature = r_val.to_bytes(coord_len, "big") + s_val.to_bytes(coord_len, "big")
+
+    return f"{header_b64}.{payload_b64}.{_b64url_encode(signature)}"
+
+
+async def _resolve_token_provider(provider: TokenProvider, name: str) -> str:
+    value = provider()
+    if inspect.isawaitable(value):
+        value = await value
+    if not isinstance(value, str) or not value:
+        raise OAuthFlowError(f"{name} must return a non-empty string")
+    return value
+
+
 def _apply_client_auth(
     form: dict[str, str],
     headers: dict[str, str],
@@ -561,20 +858,30 @@ def _apply_client_auth(
             form["client_secret"] = client_secret
 
 
-def _build_token_request(
+async def _build_token_request_async(
     token_endpoint: str,
     form: dict[str, str],
     *,
-    client_id: str,
-    client_secret: str | None,
-    auth_method: str,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    auth_method: str = "none",
+    client_auth: ClientAuthHandler | None = None,
+    allow_private_addresses: bool = False,
 ) -> httpx.Request:
+    validate_endpoint_url(
+        token_endpoint, allow_private_addresses=allow_private_addresses
+    )
     headers: dict[str, str] = {
         "Content-Type": "application/x-www-form-urlencoded",
         "Accept": "application/json",
     }
     body = dict(form)
-    _apply_client_auth(body, headers, client_id, client_secret, auth_method)
+    if client_auth is not None:
+        result = client_auth(token_endpoint, body, headers)
+        if inspect.isawaitable(result):
+            await result
+    elif client_id is not None:
+        _apply_client_auth(body, headers, client_id, client_secret, auth_method)
     return httpx.Request(
         "POST",
         token_endpoint,
@@ -645,6 +952,8 @@ class OAuthClientProvider(httpx.Auth):
         ) = None,
         timeout: float = 300.0,
         client_metadata_url: str | None = None,
+        client_auth: ClientAuthHandler | None = None,
+        allow_private_addresses: bool = False,
     ) -> None:
         self.server_url = server_url
         self.client_metadata = client_metadata
@@ -653,6 +962,8 @@ class OAuthClientProvider(httpx.Auth):
         self.callback_handler = callback_handler
         self.timeout = timeout
         self.client_metadata_url = client_metadata_url
+        self.client_auth = client_auth
+        self.allow_private_addresses = allow_private_addresses
 
         self._lock = anyio.Lock()
         self._prm: ProtectedResourceMetadata | None = None
@@ -683,6 +994,9 @@ class OAuthClientProvider(httpx.Auth):
                 candidates.append(url)
 
         for url in candidates:
+            validate_endpoint_url(
+                url, allow_private_addresses=self.allow_private_addresses
+            )
             req = httpx.Request("GET", url, headers={"Accept": "application/json"})
             resp = yield req
             await resp.aread()
@@ -711,6 +1025,9 @@ class OAuthClientProvider(httpx.Auth):
             issuer_url = f"{parsed.scheme}://{parsed.netloc}"
 
         for url in _as_metadata_discovery_urls(issuer_url):
+            validate_endpoint_url(
+                url, allow_private_addresses=self.allow_private_addresses
+            )
             req = httpx.Request("GET", url, headers={"Accept": "application/json"})
             resp = yield req
             await resp.aread()
@@ -770,6 +1087,10 @@ class OAuthClientProvider(httpx.Auth):
 
         # 2. Dynamic Client Registration (RFC 7591)
         if as_meta.registration_endpoint:
+            validate_endpoint_url(
+                as_meta.registration_endpoint,
+                allow_private_addresses=self.allow_private_addresses,
+            )
             reg_req = httpx.Request(
                 "POST",
                 as_meta.registration_endpoint,
@@ -845,12 +1166,14 @@ class OAuthClientProvider(httpx.Auth):
         }
         if scope:
             form["scope"] = scope
-        token_req = _build_token_request(
+        token_req = await _build_token_request_async(
             as_meta.token_endpoint,
             form,
             client_id=client_info.client_id,
             client_secret=client_info.client_secret,
             auth_method=client_info.token_endpoint_auth_method,
+            client_auth=self.client_auth,
+            allow_private_addresses=self.allow_private_addresses,
         )
         token_resp = yield token_req
         await token_resp.aread()
@@ -907,6 +1230,10 @@ class OAuthClientProvider(httpx.Auth):
         if effective_scope:
             auth_params["scope"] = effective_scope
 
+        validate_endpoint_url(
+            as_meta.authorization_endpoint,
+            allow_private_addresses=self.allow_private_addresses,
+        )
         sep = "&" if "?" in as_meta.authorization_endpoint else "?"
         auth_url = f"{as_meta.authorization_endpoint}{sep}{urlencode(auth_params)}"
 
@@ -934,12 +1261,14 @@ class OAuthClientProvider(httpx.Auth):
             "code_verifier": code_verifier,
             "resource": self._resource,
         }
-        token_req = _build_token_request(
+        token_req = await _build_token_request_async(
             as_meta.token_endpoint,
             form,
             client_id=client_info.client_id,
             client_secret=client_info.client_secret,
             auth_method=client_info.token_endpoint_auth_method,
+            client_auth=self.client_auth,
+            allow_private_addresses=self.allow_private_addresses,
         )
         token_resp = yield token_req
         await token_resp.aread()
@@ -1061,37 +1390,33 @@ class OAuthClientProvider(httpx.Auth):
             yield request
 
 
-class ClientCredentialsAuth(httpx.Auth):
-    """Unattended OAuth 2.1 client_credentials httpx.Auth provider."""
+class _BaseTokenEndpointAuth(httpx.Auth):
+    """Shared base for non-interactive OAuth 2.0/2.1 token-endpoint httpx.Auth providers."""
 
     requires_response_body = True
 
     def __init__(
         self,
         *,
-        client_id: str,
-        client_secret: str,
         token_url: str | None = None,
         scope: str | None = None,
         resource: str | None = None,
         server_url: str | None = None,
-        token_endpoint_auth_method: Literal[
-            "client_secret_basic", "client_secret_post"
-        ] = "client_secret_basic",
         storage: TokenStorage | None = None,
+        allow_private_addresses: bool = False,
     ) -> None:
-        if not client_id:
-            raise ValueError("client_id must be non-empty")
-        if not client_secret:
-            raise ValueError("client_secret must be non-empty")
-        self.client_id = client_id
-        self.client_secret = client_secret
+        if token_url is not None:
+            validate_endpoint_url(
+                token_url, allow_private_addresses=allow_private_addresses
+            )
         self.token_url = token_url
         self.scope = scope
         self.resource = resource
         self.server_url = server_url
-        self.token_endpoint_auth_method = token_endpoint_auth_method
-        self.storage: TokenStorage = storage if storage is not None else InMemoryTokenStorage()
+        self.storage: TokenStorage = (
+            storage if storage is not None else InMemoryTokenStorage()
+        )
+        self.allow_private_addresses = allow_private_addresses
 
         self._lock = anyio.Lock()
         self._discovered_token_url: str | None = token_url
@@ -1123,6 +1448,9 @@ class ClientCredentialsAuth(httpx.Auth):
                 candidates.append(url)
 
         for url in candidates:
+            validate_endpoint_url(
+                url, allow_private_addresses=self.allow_private_addresses
+            )
             resp = yield httpx.Request("GET", url, headers={"Accept": "application/json"})
             await resp.aread()
             if resp.status_code == 200:
@@ -1133,7 +1461,9 @@ class ClientCredentialsAuth(httpx.Auth):
                 if isinstance(data, Mapping):
                     prm = ProtectedResourceMetadata.from_dict(data)
                     if self._discovered_resource is None:
-                        self._discovered_resource = _canonical_resource_url(prm.resource)
+                        self._discovered_resource = _canonical_resource_url(
+                            prm.resource
+                        )
                     break
 
         if prm is not None and prm.authorization_servers:
@@ -1143,6 +1473,9 @@ class ClientCredentialsAuth(httpx.Auth):
             issuer_url = f"{parsed.scheme}://{parsed.netloc}"
 
         for url in _as_metadata_discovery_urls(issuer_url):
+            validate_endpoint_url(
+                url, allow_private_addresses=self.allow_private_addresses
+            )
             resp = yield httpx.Request("GET", url, headers={"Accept": "application/json"})
             await resp.aread()
             if resp.status_code == 200:
@@ -1153,12 +1486,21 @@ class ClientCredentialsAuth(httpx.Auth):
                 if isinstance(data, Mapping):
                     as_meta = OAuthMetadata.from_dict(data)
                     if as_meta.token_endpoint:
+                        validate_endpoint_url(
+                            as_meta.token_endpoint,
+                            allow_private_addresses=self.allow_private_addresses,
+                        )
                         self._discovered_token_url = as_meta.token_endpoint
                         return
 
         raise OAuthFlowError(
             f"Failed to discover token_endpoint for {target_url!r}"
         )
+
+    async def _build_grant_request(
+        self, token_endpoint: str, *, scope: str | None
+    ) -> httpx.Request:
+        raise NotImplementedError
 
     async def _fetch_token(
         self,
@@ -1179,21 +1521,10 @@ class ClientCredentialsAuth(httpx.Auth):
             pass
 
         if not self._discovered_token_url:
-            raise OAuthFlowError("No token_url available for client_credentials flow")
+            raise OAuthFlowError("No token_url available for token request")
 
-        form: dict[str, str] = {"grant_type": "client_credentials"}
-        effective_scope = scope or self.scope
-        if effective_scope:
-            form["scope"] = effective_scope
-        if self._discovered_resource:
-            form["resource"] = self._discovered_resource
-
-        token_req = _build_token_request(
-            self._discovered_token_url,
-            form,
-            client_id=self.client_id,
-            client_secret=self.client_secret,
-            auth_method=self.token_endpoint_auth_method,
+        token_req = await self._build_grant_request(
+            self._discovered_token_url, scope=scope
         )
         token_resp = yield token_req
         await token_resp.aread()
@@ -1254,13 +1585,313 @@ class ClientCredentialsAuth(httpx.Auth):
             yield request
 
 
+class ClientCredentialsAuth(_BaseTokenEndpointAuth):
+    """Unattended OAuth 2.1 client_credentials httpx.Auth provider."""
+
+    def __init__(
+        self,
+        *,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        token_url: str | None = None,
+        scope: str | None = None,
+        resource: str | None = None,
+        server_url: str | None = None,
+        token_endpoint_auth_method: Literal[
+            "client_secret_basic", "client_secret_post"
+        ] = "client_secret_basic",
+        storage: TokenStorage | None = None,
+        client_auth: ClientAuthHandler | None = None,
+        allow_private_addresses: bool = False,
+    ) -> None:
+        if client_auth is None:
+            if not client_id:
+                raise ValueError("client_id must be non-empty")
+            if not client_secret:
+                raise ValueError("client_secret must be non-empty")
+        super().__init__(
+            token_url=token_url,
+            scope=scope,
+            resource=resource,
+            server_url=server_url,
+            storage=storage,
+            allow_private_addresses=allow_private_addresses,
+        )
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.token_endpoint_auth_method = token_endpoint_auth_method
+        self.client_auth = client_auth
+
+    async def _build_grant_request(
+        self, token_endpoint: str, *, scope: str | None
+    ) -> httpx.Request:
+        form: dict[str, str] = {"grant_type": "client_credentials"}
+        effective_scope = scope or self.scope
+        if effective_scope:
+            form["scope"] = effective_scope
+        if self._discovered_resource:
+            form["resource"] = self._discovered_resource
+        return await _build_token_request_async(
+            token_endpoint,
+            form,
+            client_id=self.client_id,
+            client_secret=self.client_secret,
+            auth_method=self.token_endpoint_auth_method,
+            client_auth=self.client_auth,
+            allow_private_addresses=self.allow_private_addresses,
+        )
+
+
+class PrivateKeyJWTOAuthProvider(_BaseTokenEndpointAuth):
+    """RFC 7523 ``private_key_jwt`` client_credentials httpx.Auth provider.
+
+    Mirrors ``mcp`` Python SDK's ``PrivateKeyJWTOAuthProvider``: authenticates
+    to the token endpoint using ``client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer``
+    and a freshly signed JWT ``client_assertion``.
+
+    Provide either ``private_key`` (PEM string/bytes or JWK dict/JSON) with
+    ``algorithm`` (``RS256``, ``RS384``, ``RS512``, ``ES256``, ``ES384``), or a
+    custom sync/async ``assertion_signer`` callback (for KMS/HSM/custom libraries).
+    """
+
+    def __init__(
+        self,
+        client_id: str,
+        *,
+        private_key: str | bytes | Mapping[str, Any] | None = None,
+        algorithm: JWTAlgorithm = "RS256",
+        assertion_signer: AssertionSigner | None = None,
+        token_url: str | None = None,
+        server_url: str | None = None,
+        token_endpoint_audience: str | None = None,
+        key_id: str | None = None,
+        scope: str | None = None,
+        resource: str | None = None,
+        assertion_lifetime: int = 300,
+        storage: TokenStorage | None = None,
+        allow_private_addresses: bool = False,
+    ) -> None:
+        if not client_id:
+            raise ValueError("client_id must be non-empty")
+        if private_key is None and assertion_signer is None:
+            raise ValueError("Provide either private_key or assertion_signer")
+        if private_key is not None and assertion_signer is not None:
+            raise ValueError("Provide either private_key or assertion_signer, not both")
+        if private_key is not None and algorithm not in _SUPPORTED_JWT_ALGORITHMS:
+            raise ValueError(
+                f"Unsupported algorithm {algorithm!r}; expected one of {sorted(_SUPPORTED_JWT_ALGORITHMS)}"
+            )
+        if assertion_lifetime <= 0:
+            raise ValueError("assertion_lifetime must be positive")
+
+        super().__init__(
+            token_url=token_url,
+            scope=scope,
+            resource=resource,
+            server_url=server_url,
+            storage=storage,
+            allow_private_addresses=allow_private_addresses,
+        )
+        self.client_id = client_id
+        self.private_key = private_key
+        self.algorithm: JWTAlgorithm = algorithm
+        self.assertion_signer = assertion_signer
+        self.token_endpoint_audience = token_endpoint_audience
+        self.key_id = key_id
+        self.assertion_lifetime = assertion_lifetime
+
+    async def _create_client_assertion(self, token_endpoint: str) -> str:
+        now = int(time.time())
+        claims: dict[str, Any] = {
+            "iss": self.client_id,
+            "sub": self.client_id,
+            "aud": self.token_endpoint_audience or token_endpoint,
+            "jti": secrets.token_urlsafe(16),
+            "iat": now,
+            "exp": now + self.assertion_lifetime,
+        }
+        if self.assertion_signer is not None:
+            signed = self.assertion_signer(claims)
+            if inspect.isawaitable(signed):
+                signed = await signed
+            if not isinstance(signed, str) or not signed:
+                raise OAuthFlowError("assertion_signer must return a non-empty JWT string")
+            return signed
+        assert self.private_key is not None
+        return _sign_jwt_assertion(
+            claims,
+            private_key=self.private_key,
+            algorithm=self.algorithm,
+            key_id=self.key_id,
+        )
+
+    async def _build_grant_request(
+        self, token_endpoint: str, *, scope: str | None
+    ) -> httpx.Request:
+        assertion = await self._create_client_assertion(token_endpoint)
+        form: dict[str, str] = {
+            "grant_type": "client_credentials",
+            "client_assertion_type": JWT_BEARER_CLIENT_ASSERTION_TYPE,
+            "client_assertion": assertion,
+        }
+        effective_scope = scope or self.scope
+        if effective_scope:
+            form["scope"] = effective_scope
+        if self._discovered_resource:
+            form["resource"] = self._discovered_resource
+        return await _build_token_request_async(
+            token_endpoint,
+            form,
+            allow_private_addresses=self.allow_private_addresses,
+        )
+
+
+class JwtBearerAuth(_BaseTokenEndpointAuth):
+    """RFC 7523 ``urn:ietf:params:oauth:grant-type:jwt-bearer`` httpx.Auth provider.
+
+    Supports clientless workload identity (e.g. Kubernetes/cloud OIDC JWTs,
+    ID-JAG assertions) as well as optional client authentication via ``client_auth``.
+    """
+
+    def __init__(
+        self,
+        assertion_provider: TokenProvider,
+        *,
+        token_url: str | None = None,
+        server_url: str | None = None,
+        scope: str | None = None,
+        resource: str | None = None,
+        client_auth: ClientAuthHandler | None = None,
+        storage: TokenStorage | None = None,
+        allow_private_addresses: bool = False,
+    ) -> None:
+        super().__init__(
+            token_url=token_url,
+            scope=scope,
+            resource=resource,
+            server_url=server_url,
+            storage=storage,
+            allow_private_addresses=allow_private_addresses,
+        )
+        self.assertion_provider = assertion_provider
+        self.client_auth = client_auth
+
+    async def _build_grant_request(
+        self, token_endpoint: str, *, scope: str | None
+    ) -> httpx.Request:
+        assertion = await _resolve_token_provider(
+            self.assertion_provider, "assertion_provider"
+        )
+        form: dict[str, str] = {
+            "grant_type": JWT_BEARER_GRANT_TYPE,
+            "assertion": assertion,
+        }
+        effective_scope = scope or self.scope
+        if effective_scope:
+            form["scope"] = effective_scope
+        if self._discovered_resource:
+            form["resource"] = self._discovered_resource
+        return await _build_token_request_async(
+            token_endpoint,
+            form,
+            client_auth=self.client_auth,
+            allow_private_addresses=self.allow_private_addresses,
+        )
+
+
+class TokenExchangeAuth(_BaseTokenEndpointAuth):
+    """RFC 8693 ``urn:ietf:params:oauth:grant-type:token-exchange`` httpx.Auth provider.
+
+    Supports delegation, impersonation, and Enterprise-Managed Authorization
+    (ID-JAG / cross-app access) with optional actor token and ``client_auth``.
+    """
+
+    def __init__(
+        self,
+        subject_token_provider: TokenProvider,
+        subject_token_type: str,
+        *,
+        actor_token_provider: TokenProvider | None = None,
+        actor_token_type: str | None = None,
+        requested_token_type: str | None = None,
+        resource: str | None = None,
+        audience: str | None = None,
+        scope: str | None = None,
+        token_url: str | None = None,
+        server_url: str | None = None,
+        client_auth: ClientAuthHandler | None = None,
+        storage: TokenStorage | None = None,
+        allow_private_addresses: bool = False,
+    ) -> None:
+        if not subject_token_type:
+            raise ValueError("subject_token_type must be non-empty")
+        if (actor_token_provider is None) != (actor_token_type is None):
+            raise ValueError(
+                "actor_token_provider and actor_token_type must be provided together"
+            )
+        super().__init__(
+            token_url=token_url,
+            scope=scope,
+            resource=resource,
+            server_url=server_url,
+            storage=storage,
+            allow_private_addresses=allow_private_addresses,
+        )
+        self.subject_token_provider = subject_token_provider
+        self.subject_token_type = subject_token_type
+        self.actor_token_provider = actor_token_provider
+        self.actor_token_type = actor_token_type
+        self.requested_token_type = requested_token_type
+        self.audience = audience
+        self.client_auth = client_auth
+
+    async def _build_grant_request(
+        self, token_endpoint: str, *, scope: str | None
+    ) -> httpx.Request:
+        subject_token = await _resolve_token_provider(
+            self.subject_token_provider, "subject_token_provider"
+        )
+        form: dict[str, str] = {
+            "grant_type": TOKEN_EXCHANGE_GRANT_TYPE,
+            "subject_token": subject_token,
+            "subject_token_type": self.subject_token_type,
+        }
+        if self.actor_token_provider is not None and self.actor_token_type is not None:
+            actor_token = await _resolve_token_provider(
+                self.actor_token_provider, "actor_token_provider"
+            )
+            form["actor_token"] = actor_token
+            form["actor_token_type"] = self.actor_token_type
+        if self.requested_token_type:
+            form["requested_token_type"] = self.requested_token_type
+        if self._discovered_resource:
+            form["resource"] = self._discovered_resource
+        if self.audience:
+            form["audience"] = self.audience
+        effective_scope = scope or self.scope
+        if effective_scope:
+            form["scope"] = effective_scope
+        return await _build_token_request_async(
+            token_endpoint,
+            form,
+            client_auth=self.client_auth,
+            allow_private_addresses=self.allow_private_addresses,
+        )
+
+
 __all__ = [
     "AccessToken",
+    "AssertionSigner",
     "AuthorizationCodeResult",
     "BearerAuth",
     "BearerAuthMiddleware",
+    "ClientAuthHandler",
     "ClientCredentialsAuth",
     "InMemoryTokenStorage",
+    "JWTAlgorithm",
+    "JWT_BEARER_CLIENT_ASSERTION_TYPE",
+    "JWT_BEARER_GRANT_TYPE",
+    "JwtBearerAuth",
     "OAuthClientInformationFull",
     "OAuthClientMetadata",
     "OAuthClientProvider",
@@ -1269,11 +1900,21 @@ __all__ = [
     "OAuthRegistrationError",
     "OAuthToken",
     "OAuthTokenError",
+    "PrivateKeyJWTOAuthProvider",
     "ProtectedResourceMetadata",
+    "TOKEN_EXCHANGE_GRANT_TYPE",
+    "TOKEN_TYPE_ACCESS_TOKEN",
+    "TOKEN_TYPE_ID_JAG",
+    "TOKEN_TYPE_ID_TOKEN",
+    "TOKEN_TYPE_JWT",
+    "TOKEN_TYPE_REFRESH_TOKEN",
+    "TokenExchangeAuth",
+    "TokenProvider",
     "TokenStorage",
     "TokenVerifier",
     "format_www_authenticate",
     "is_insufficient_scope",
     "parse_www_authenticate",
     "protected_resource_metadata_app",
+    "validate_endpoint_url",
 ]

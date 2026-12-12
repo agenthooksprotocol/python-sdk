@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/agenthooksprotocol/python-sdk/compare/v0.16.0...v0.17.0) (2026-12-12)
+
+
+### Features
+
+* **oauth:** add private_key_jwt, workload identity grants, and SSRF guard ([#64](https://github.com/agenthooksprotocol/python-sdk/issues/64)) ([37410a1](https://github.com/agenthooksprotocol/python-sdk/commit/37410a1123f9085b3658adf2dc213c0a234381f5))
+
 ## [0.16.0](https://github.com/agenthooksprotocol/python-sdk/compare/v0.15.0...v0.16.0) (2026-12-11)
 
 

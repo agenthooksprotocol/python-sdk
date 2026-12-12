@@ -18,13 +18,23 @@ from agenthooksprotocol.oauth import (
     BearerAuth,
     ClientCredentialsAuth,
     InMemoryTokenStorage,
+    JWT_BEARER_CLIENT_ASSERTION_TYPE,
+    JWT_BEARER_GRANT_TYPE,
+    JwtBearerAuth,
     OAuthClientInformationFull,
     OAuthClientMetadata,
     OAuthClientProvider,
     OAuthFlowError,
     OAuthToken,
+    PrivateKeyJWTOAuthProvider,
+    TOKEN_EXCHANGE_GRANT_TYPE,
+    TOKEN_TYPE_ACCESS_TOKEN,
+    TOKEN_TYPE_ID_JAG,
+    TOKEN_TYPE_ID_TOKEN,
+    TokenExchangeAuth,
     TokenStorage,
     parse_www_authenticate,
+    validate_endpoint_url,
 )
 from agenthooksprotocol.permission import Permission
 from agenthooksprotocol.transports.http import HTTPTransport
@@ -741,6 +751,573 @@ class DuckTypingAndDirectHttpxAuthTests(unittest.TestCase):
             parsed["resource_metadata"],
             "https://hooks.example.com/.well-known/oauth-protected-resource",
         )
+
+
+def _b64url_decode_json(segment: str) -> dict[str, object]:
+    padded = segment + "=" * (-len(segment) % 4)
+    return json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+
+
+def _b64url_encode_int(n: int, length: int | None = None) -> str:
+    size = length if length is not None else max(1, (n.bit_length() + 7) // 8)
+    raw = n.to_bytes(size, "big")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+class PrivateKeyJWTAndPluggableAuthTests(unittest.TestCase):
+    def test_private_key_jwt_rsa_pem_signature_and_claims(self) -> None:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+        rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem_str = rsa_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("utf-8")
+
+        async def run() -> None:
+            token_url = "https://auth.example.com/oauth/token"
+            resource_url = "https://hooks.example.com/ahp"
+            seen_assertions: list[str] = []
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                if str(request.url) == token_url:
+                    form = parse_qs(request.content.decode("utf-8"))
+                    self.assertEqual(form["grant_type"], ["client_credentials"])
+                    self.assertEqual(
+                        form["client_assertion_type"],
+                        [JWT_BEARER_CLIENT_ASSERTION_TYPE],
+                    )
+                    self.assertEqual(form["scope"], ["hooks:intercept"])
+                    self.assertEqual(form["resource"], [resource_url])
+                    assertion = form["client_assertion"][0]
+                    seen_assertions.append(assertion)
+
+                    header_b64, payload_b64, sig_b64 = assertion.split(".")
+                    header = _b64url_decode_json(header_b64)
+                    claims = _b64url_decode_json(payload_b64)
+                    self.assertEqual(header, {"alg": "RS256", "kid": "rsa-key-1", "typ": "JWT"})
+                    self.assertEqual(claims["iss"], "jwt-client")
+                    self.assertEqual(claims["sub"], "jwt-client")
+                    self.assertEqual(claims["aud"], "https://auth.example.com")
+                    self.assertIsInstance(claims["jti"], str)
+
+                    # Verify cryptographic signature using public key
+                    sig = base64.urlsafe_b64decode(
+                        (sig_b64 + "=" * (-len(sig_b64) % 4)).encode("ascii")
+                    )
+                    rsa_key.public_key().verify(
+                        sig,
+                        f"{header_b64}.{payload_b64}".encode("ascii"),
+                        padding.PKCS1v15(),
+                        hashes.SHA256(),
+                    )
+                    return httpx.Response(
+                        200,
+                        json={
+                            "access_token": f"pkjwt-tok-{len(seen_assertions)}",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        },
+                    )
+                if request.headers.get("authorization") == "Bearer pkjwt-tok-1":
+                    return httpx.Response(401, headers={"WWW-Authenticate": "Bearer"})
+                if request.headers.get("authorization") == "Bearer pkjwt-tok-2":
+                    return httpx.Response(200, json={"ok": True})
+                return httpx.Response(401)
+
+            auth = PrivateKeyJWTOAuthProvider(
+                client_id="jwt-client",
+                private_key=pem_str,
+                algorithm="RS256",
+                key_id="rsa-key-1",
+                token_url=token_url,
+                token_endpoint_audience="https://auth.example.com",
+                scope="hooks:intercept",
+                resource=resource_url,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler), auth=auth
+            ) as client:
+                resp = await client.post(resource_url, json={"ping": True})
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(len(seen_assertions), 2)
+                # Fresh jti per assertion
+                jti_1 = _b64url_decode_json(seen_assertions[0].split(".")[1])["jti"]
+                jti_2 = _b64url_decode_json(seen_assertions[1].split(".")[1])["jti"]
+                self.assertNotEqual(jti_1, jti_2)
+
+        anyio.run(run)
+
+    def test_private_key_jwt_es256_jwk_signature(self) -> None:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+
+        ec_key = ec.generate_private_key(ec.SECP256R1())
+        priv_nums = ec_key.private_numbers()
+        pub_nums = priv_nums.public_numbers
+        jwk = {
+            "kty": "EC",
+            "crv": "P-256",
+            "kid": "ec-jwk-1",
+            "x": _b64url_encode_int(pub_nums.x, 32),
+            "y": _b64url_encode_int(pub_nums.y, 32),
+            "d": _b64url_encode_int(priv_nums.private_value, 32),
+        }
+
+        async def run() -> None:
+            token_url = "https://auth.example.com/token"
+            resource_url = "https://hooks.example.com/ahp"
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                if str(request.url) == token_url:
+                    form = parse_qs(request.content.decode("utf-8"))
+                    assertion = form["client_assertion"][0]
+                    header_b64, payload_b64, sig_b64 = assertion.split(".")
+                    header = _b64url_decode_json(header_b64)
+                    self.assertEqual(header, {"alg": "ES256", "kid": "ec-jwk-1", "typ": "JWT"})
+                    raw_sig = base64.urlsafe_b64decode(
+                        (sig_b64 + "=" * (-len(sig_b64) % 4)).encode("ascii")
+                    )
+                    self.assertEqual(len(raw_sig), 64)
+                    r_val = int.from_bytes(raw_sig[:32], "big")
+                    s_val = int.from_bytes(raw_sig[32:], "big")
+                    der_sig = encode_dss_signature(r_val, s_val)
+                    ec_key.public_key().verify(
+                        der_sig,
+                        f"{header_b64}.{payload_b64}".encode("ascii"),
+                        ec.ECDSA(hashes.SHA256()),
+                    )
+                    return httpx.Response(
+                        200, json={"access_token": "es256-tok", "token_type": "Bearer"}
+                    )
+                if request.headers.get("authorization") == "Bearer es256-tok":
+                    return httpx.Response(200, json={"ok": True})
+                return httpx.Response(401)
+
+            auth = PrivateKeyJWTOAuthProvider(
+                client_id="ec-client",
+                private_key=jwk,
+                algorithm="ES256",
+                token_url=token_url,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler), auth=auth
+            ) as client:
+                resp = await client.get(resource_url)
+                self.assertEqual(resp.status_code, 200)
+
+        anyio.run(run)
+
+    def test_private_key_jwt_custom_assertion_signer_with_discovery(self) -> None:
+        async def run() -> None:
+            resource_url = "https://hooks.example.com/ahp"
+            issuer = "https://auth.example.com"
+            captured_claims: list[dict[str, object]] = []
+
+            async def kms_signer(claims: dict[str, object]) -> str:
+                captured_claims.append(dict(claims))
+                return "kms.signed.jwt"
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if url == "https://hooks.example.com/.well-known/oauth-protected-resource/ahp":
+                    return httpx.Response(
+                        200,
+                        json={"resource": resource_url, "authorization_servers": [issuer]},
+                    )
+                if url == f"{issuer}/.well-known/oauth-authorization-server":
+                    return httpx.Response(
+                        200,
+                        json={"issuer": issuer, "token_endpoint": f"{issuer}/token"},
+                    )
+                if url == f"{issuer}/token":
+                    form = parse_qs(request.content.decode("utf-8"))
+                    self.assertEqual(form["client_assertion"], ["kms.signed.jwt"])
+                    return httpx.Response(
+                        200, json={"access_token": "kms-tok", "token_type": "Bearer"}
+                    )
+                if request.headers.get("authorization") == "Bearer kms-tok":
+                    return httpx.Response(200, json={"ok": True})
+                return httpx.Response(401)
+
+            auth = PrivateKeyJWTOAuthProvider(
+                client_id="kms-client",
+                assertion_signer=kms_signer,
+                server_url=resource_url,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler), auth=auth
+            ) as client:
+                resp = await client.post(resource_url, json={})
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(len(captured_claims), 1)
+                self.assertEqual(captured_claims[0]["aud"], f"{issuer}/token")
+
+        anyio.run(run)
+
+    def test_private_key_jwt_init_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            PrivateKeyJWTOAuthProvider(client_id="", assertion_signer=lambda _: "x")
+        with self.assertRaises(ValueError):
+            PrivateKeyJWTOAuthProvider(client_id="cid")
+        with self.assertRaises(ValueError):
+            PrivateKeyJWTOAuthProvider(
+                client_id="cid", private_key="pem", assertion_signer=lambda _: "x"
+            )
+
+    def test_pluggable_client_auth_on_client_credentials_and_oauth_provider(self) -> None:
+        async def run() -> None:
+            token_url = "https://auth.example.com/token"
+            resource_url = "https://hooks.example.com/ahp"
+
+            async def custom_client_auth(
+                endpoint: str, form: dict[str, str], headers: dict[str, str]
+            ) -> None:
+                headers["X-Custom-Client-Auth"] = f"aud={endpoint}"
+                form["client_id"] = "plugged-client"
+
+            async def cc_handler(request: httpx.Request) -> httpx.Response:
+                if str(request.url) == token_url:
+                    self.assertEqual(
+                        request.headers.get("x-custom-client-auth"), f"aud={token_url}"
+                    )
+                    form = parse_qs(request.content.decode("utf-8"))
+                    self.assertEqual(form["client_id"], ["plugged-client"])
+                    return httpx.Response(
+                        200, json={"access_token": "plugged-tok", "token_type": "Bearer"}
+                    )
+                if request.headers.get("authorization") == "Bearer plugged-tok":
+                    return httpx.Response(200, json={"ok": True})
+                return httpx.Response(401)
+
+            cc_auth = ClientCredentialsAuth(
+                token_url=token_url,
+                client_auth=custom_client_auth,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(cc_handler), auth=cc_auth
+            ) as client:
+                resp = await client.get(resource_url)
+                self.assertEqual(resp.status_code, 200)
+
+            # Also verify pluggable client_auth on OAuthClientProvider
+            issuer = "https://auth.example.com"
+            pending_state: list[str] = []
+
+            async def redirect_handler(url: str) -> None:
+                pending_state.append(parse_qs(urlsplit(url).query)["state"][0])
+
+            async def callback_handler() -> tuple[str, str | None]:
+                return ("code-1", pending_state[-1])
+
+            async def pkce_handler(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if "/.well-known/oauth-protected-resource" in url:
+                    return httpx.Response(
+                        200,
+                        json={"resource": resource_url, "authorization_servers": [issuer]},
+                    )
+                if "/.well-known/oauth-authorization-server" in url:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "issuer": issuer,
+                            "authorization_endpoint": f"{issuer}/authorize",
+                            "token_endpoint": token_url,
+                        },
+                    )
+                if url == token_url:
+                    self.assertEqual(
+                        request.headers.get("x-custom-client-auth"), f"aud={token_url}"
+                    )
+                    return httpx.Response(
+                        200, json={"access_token": "pkce-plugged", "token_type": "Bearer"}
+                    )
+                if request.headers.get("authorization") == "Bearer pkce-plugged":
+                    return httpx.Response(200, json={"ok": True})
+                return httpx.Response(401, headers={"WWW-Authenticate": "Bearer"})
+
+            provider = OAuthClientProvider(
+                server_url=resource_url,
+                client_metadata=OAuthClientMetadata(
+                    redirect_uris=["http://127.0.0.1:8765/cb"]
+                ),
+                storage=InMemoryTokenStorage(
+                    client_info=OAuthClientInformationFull(
+                        client_id="plugged-client",
+                        redirect_uris=["http://127.0.0.1:8765/cb"],
+                    )
+                ),
+                redirect_handler=redirect_handler,
+                callback_handler=callback_handler,
+                client_auth=custom_client_auth,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(pkce_handler), auth=provider
+            ) as client:
+                resp = await client.get(resource_url)
+                self.assertEqual(resp.status_code, 200)
+
+        anyio.run(run)
+
+
+class WorkloadIdentityAndTokenExchangeTests(unittest.TestCase):
+    def test_jwt_bearer_auth_clientless_with_discovery_and_transport(self) -> None:
+        async def run() -> None:
+            resource_url = "https://hooks.example.com/ahp"
+            issuer = "https://idp.example.com"
+
+            async def get_workload_jwt() -> str:
+                return "eyJ.workload.assertion"
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if url == "https://hooks.example.com/.well-known/oauth-protected-resource/ahp":
+                    return httpx.Response(
+                        200,
+                        json={"resource": resource_url, "authorization_servers": [issuer]},
+                    )
+                if url == f"{issuer}/.well-known/oauth-authorization-server":
+                    return httpx.Response(
+                        200,
+                        json={"issuer": issuer, "token_endpoint": f"{issuer}/token"},
+                    )
+                if url == f"{issuer}/token":
+                    form = parse_qs(request.content.decode("utf-8"))
+                    self.assertEqual(form["grant_type"], [JWT_BEARER_GRANT_TYPE])
+                    self.assertEqual(form["assertion"], ["eyJ.workload.assertion"])
+                    self.assertEqual(form["scope"], ["hooks:intercept"])
+                    self.assertEqual(form["resource"], [resource_url])
+                    # Clientless: no client_id or Authorization header
+                    self.assertNotIn("client_id", form)
+                    self.assertIsNone(request.headers.get("authorization"))
+                    return httpx.Response(
+                        200,
+                        json={
+                            "access_token": "workload-access-tok",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        },
+                    )
+                if request.headers.get("authorization") == "Bearer workload-access-tok":
+                    body = json.loads(request.content)
+                    return httpx.Response(200, json=_allow_response(body["id"]))
+                return httpx.Response(401)
+
+            auth = JwtBearerAuth(
+                assertion_provider=get_workload_jwt,
+                server_url=resource_url,
+                scope="hooks:intercept",
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                transport = HTTPTransport(resource_url, client=client, auth=auth)
+                result = await transport.request(_intercept_request())
+                self.assertEqual(result["id"], "oauth-req-1")
+
+        anyio.run(run)
+
+    def test_token_exchange_auth_id_jag_with_actor_and_client_auth(self) -> None:
+        async def run() -> None:
+            token_url = "https://idp.example.com/oauth/token"
+            resource_url = "https://hooks.example.com/ahp"
+
+            def client_auth(
+                endpoint: str, form: dict[str, str], headers: dict[str, str]
+            ) -> None:
+                form["client_id"] = "agent-client"
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                if str(request.url) == token_url:
+                    form = parse_qs(request.content.decode("utf-8"))
+                    self.assertEqual(form["grant_type"], [TOKEN_EXCHANGE_GRANT_TYPE])
+                    self.assertEqual(form["subject_token"], ["user-id-token"])
+                    self.assertEqual(form["subject_token_type"], [TOKEN_TYPE_ID_TOKEN])
+                    self.assertEqual(form["actor_token"], ["agent-actor-token"])
+                    self.assertEqual(form["actor_token_type"], [TOKEN_TYPE_ACCESS_TOKEN])
+                    self.assertEqual(form["requested_token_type"], [TOKEN_TYPE_ID_JAG])
+                    self.assertEqual(form["resource"], [resource_url])
+                    self.assertEqual(form["audience"], ["https://auth.example.com"])
+                    self.assertEqual(form["scope"], ["hooks:intercept"])
+                    self.assertEqual(form["client_id"], ["agent-client"])
+                    return httpx.Response(
+                        200,
+                        json={
+                            "access_token": "exchanged-jag-tok",
+                            "token_type": "Bearer",
+                            "expires_in": 600,
+                        },
+                    )
+                if request.headers.get("authorization") == "Bearer exchanged-jag-tok":
+                    body = json.loads(request.content)
+                    return httpx.Response(200, json=_allow_response(body["id"]))
+                return httpx.Response(401)
+
+            auth = TokenExchangeAuth(
+                subject_token_provider=lambda: "user-id-token",
+                subject_token_type=TOKEN_TYPE_ID_TOKEN,
+                actor_token_provider=lambda: "agent-actor-token",
+                actor_token_type=TOKEN_TYPE_ACCESS_TOKEN,
+                requested_token_type=TOKEN_TYPE_ID_JAG,
+                resource=resource_url,
+                audience="https://auth.example.com",
+                scope="hooks:intercept",
+                token_url=token_url,
+                client_auth=client_auth,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                transport = HTTPTransport(resource_url, client=client, auth=auth)
+                result = await transport.request(_intercept_request())
+                self.assertEqual(result["id"], "oauth-req-1")
+
+        anyio.run(run)
+
+    def test_token_exchange_actor_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            TokenExchangeAuth(
+                subject_token_provider=lambda: "tok",
+                subject_token_type=TOKEN_TYPE_ID_TOKEN,
+                actor_token_provider=lambda: "act",
+            )
+        with self.assertRaises(ValueError):
+            TokenExchangeAuth(
+                subject_token_provider=lambda: "tok",
+                subject_token_type=TOKEN_TYPE_ID_TOKEN,
+                actor_token_type=TOKEN_TYPE_ACCESS_TOKEN,
+            )
+
+
+class SSRFEndpointGuardTests(unittest.TestCase):
+    def test_validate_endpoint_url_blocks_private_and_non_https_by_default(self) -> None:
+        blocked = [
+            "http://auth.example.com/token",
+            "https://localhost/token",
+            "https://sub.localhost/token",
+            "https://127.0.0.1/token",
+            "https://127.1.2.3:8443/token",
+            "https://[::1]/token",
+            "https://10.0.0.1/token",
+            "https://172.16.5.4/token",
+            "https://192.168.1.10/token",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/token",
+            "https://[fc00::1]/token",
+            "https://[fd12:3456::1]/token",
+            "https://[::ffff:169.254.169.254]/token",
+            "file:///etc/passwd",
+        ]
+        for url in blocked:
+            with self.assertRaises(OAuthFlowError, msg=f"Expected {url} to be blocked"):
+                validate_endpoint_url(url)
+
+        # Public HTTPS URLs pass
+        self.assertEqual(
+            validate_endpoint_url("https://auth.example.com/token"),
+            "https://auth.example.com/token",
+        )
+        self.assertEqual(
+            validate_endpoint_url("https://93.184.216.34/token"),
+            "https://93.184.216.34/token",
+        )
+
+        # Opt-in allow_private_addresses permits local HTTP / private IPs
+        self.assertEqual(
+            validate_endpoint_url(
+                "http://127.0.0.1:8080/token", allow_private_addresses=True
+            ),
+            "http://127.0.0.1:8080/token",
+        )
+        # Non-HTTP(S) schemes remain rejected even with allow_private_addresses=True
+        with self.assertRaises(OAuthFlowError):
+            validate_endpoint_url("file:///etc/passwd", allow_private_addresses=True)
+
+    def test_oauth_provider_blocks_ssrf_in_www_authenticate_and_discovery(self) -> None:
+        async def run() -> None:
+            server_url = "https://hooks.example.com/ahp"
+            metadata_fetches: list[str] = []
+
+            async def malicious_handler(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if url != server_url:
+                    metadata_fetches.append(url)
+                return httpx.Response(
+                    401,
+                    headers={
+                        "WWW-Authenticate": (
+                            'Bearer resource_metadata="http://169.254.169.254/latest/meta-data/"'
+                        )
+                    },
+                )
+
+            provider = OAuthClientProvider(
+                server_url=server_url,
+                client_metadata=OAuthClientMetadata(
+                    redirect_uris=["http://127.0.0.1:8000/cb"]
+                ),
+                storage=InMemoryTokenStorage(),
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(malicious_handler), auth=provider
+            ) as client:
+                with self.assertRaises(OAuthFlowError):
+                    await client.get(server_url)
+            self.assertEqual(metadata_fetches, [])
+
+        anyio.run(run)
+
+    def test_token_providers_block_private_token_url_unless_opted_in(self) -> None:
+        local_token_url = "http://127.0.0.1:9000/token"
+
+        with self.assertRaises(OAuthFlowError):
+            ClientCredentialsAuth(
+                client_id="c", client_secret="s", token_url=local_token_url
+            )
+        with self.assertRaises(OAuthFlowError):
+            PrivateKeyJWTOAuthProvider(
+                client_id="c",
+                assertion_signer=lambda _: "jwt",
+                token_url=local_token_url,
+            )
+        with self.assertRaises(OAuthFlowError):
+            JwtBearerAuth(
+                assertion_provider=lambda: "jwt", token_url=local_token_url
+            )
+        with self.assertRaises(OAuthFlowError):
+            TokenExchangeAuth(
+                subject_token_provider=lambda: "tok",
+                subject_token_type=TOKEN_TYPE_ID_TOKEN,
+                token_url=local_token_url,
+            )
+
+        async def run() -> None:
+            async def handler(request: httpx.Request) -> httpx.Response:
+                if str(request.url) == local_token_url:
+                    return httpx.Response(
+                        200, json={"access_token": "local-tok", "token_type": "Bearer"}
+                    )
+                if request.headers.get("authorization") == "Bearer local-tok":
+                    return httpx.Response(200, json={"ok": True})
+                return httpx.Response(401)
+
+            auth = ClientCredentialsAuth(
+                client_id="c",
+                client_secret="s",
+                token_url=local_token_url,
+                allow_private_addresses=True,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler), auth=auth
+            ) as client:
+                resp = await client.get("http://127.0.0.1:9000/ahp")
+                self.assertEqual(resp.status_code, 200)
+
+        anyio.run(run)
 
 
 if __name__ == "__main__":

@@ -15,10 +15,14 @@ pip install "agenthooksprotocol[oauth]"
 
 `agenthooksprotocol.oauth` mirrors the MCP 2025-11-25 specification and the official `mcp` Python SDK structurally, with zero dependency on `mcp`:
 
-- **`OAuthClientProvider(httpx.Auth)`**: interactive Authorization Code + PKCE (`S256`) flow with RFC 9728 Protected Resource Metadata discovery, RFC 8414 / OIDC Authorization Server discovery, pre-registered / CIMD / RFC 7591 DCR client selection, RFC 8707 `resource` indicators, automatic refresh token renewal, and `403 insufficient_scope` step-up. Loopback redirects allow `127.0.0.1`, `[::1]`, and `localhost`.
+- **`OAuthClientProvider(httpx.Auth)`**: interactive Authorization Code + PKCE (`S256`) flow with RFC 9728 Protected Resource Metadata discovery, RFC 8414 / OIDC Authorization Server discovery, pre-registered / CIMD / RFC 7591 DCR client selection, RFC 8707 `resource` indicators, automatic refresh token renewal, pluggable `client_auth`, and `403 insufficient_scope` step-up. Loopback redirects allow `127.0.0.1`, `[::1]`, and `localhost`.
 - **`TokenStorage` / `InMemoryTokenStorage`**: async token and client-registration storage protocol (`get_tokens`, `set_tokens`, `get_client_info`, `set_client_info`).
-- **`ClientCredentialsAuth(httpx.Auth)`**: unattended `client_credentials` flow with optional PRM/AS discovery and `client_secret_basic` or `client_secret_post` authentication.
+- **`ClientCredentialsAuth(httpx.Auth)`**: unattended `client_credentials` flow with optional PRM/AS discovery, `client_secret_basic` / `client_secret_post`, or a pluggable `client_auth` callback.
+- **`PrivateKeyJWTOAuthProvider(httpx.Auth)`**: RFC 7523 `private_key_jwt` `client_credentials` flow supporting PEM/JWK keys (`RS256`, `RS384`, `RS512`, `ES256`, `ES384` when `cryptography` is installed) or a custom sync/async `assertion_signer` (e.g. KMS/HSM).
+- **`JwtBearerAuth(httpx.Auth)`**: RFC 7523 `urn:ietf:params:oauth:grant-type:jwt-bearer` flow for clientless workload identity or ID-JAG assertions, with optional `client_auth`.
+- **`TokenExchangeAuth(httpx.Auth)`**: RFC 8693 `urn:ietf:params:oauth:grant-type:token-exchange` flow for delegation, impersonation, and Enterprise-Managed Authorization (ID-JAG), with optional actor tokens and `client_auth`.
 - **`BearerAuth(httpx.Auth)`**: static Bearer token authentication (also importable from `agenthooksprotocol.auth`).
+- **SSRF / private-address guard (`validate_endpoint_url`)**: enabled by default on all OAuth providers (`allow_private_addresses=False`), blocking non-HTTPS URLs, loopback (`localhost`, `127.0.0.0/8`, `::1`), RFC 1918 private ranges, link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), and IPv6 ULA (`fc00::/7`) on discovered metadata, registration, authorization, and token endpoints. Pass `allow_private_addresses=True` for local development.
 
 Because AHP accepts any `httpx.Auth` directly, a harness already using `mcp.client.auth.OAuthClientProvider` can pass it straight into `Hooks(..., auth=mcp_oauth)` or `HTTPTransport(..., auth=mcp_oauth)` with no adapter.
 
@@ -62,6 +66,43 @@ auth = ClientCredentialsAuth(
 )
 
 # hooks = Hooks(config, ..., auth=auth)
+```
+
+### Private Key JWT & Workload Identity Examples
+
+```python
+from agenthooksprotocol.oauth import (
+    JwtBearerAuth,
+    PrivateKeyJWTOAuthProvider,
+    TOKEN_TYPE_ID_JAG,
+    TOKEN_TYPE_ID_TOKEN,
+    TokenExchangeAuth,
+)
+
+# RFC 7523 private_key_jwt (PEM/JWK or custom KMS assertion_signer)
+pkjwt_auth = PrivateKeyJWTOAuthProvider(
+    client_id="harness-service",
+    private_key=pem_or_jwk,
+    algorithm="ES256",
+    key_id="key-2026-01",
+    server_url="https://hooks.example.com/ahp",
+)
+
+# RFC 7523 jwt-bearer (clientless workload identity)
+workload_auth = JwtBearerAuth(
+    assertion_provider=fetch_k8s_or_oidc_jwt,
+    server_url="https://hooks.example.com/ahp",
+    scope="hooks:intercept",
+)
+
+# RFC 8693 token-exchange (Enterprise-Managed Authorization / ID-JAG)
+exchange_auth = TokenExchangeAuth(
+    subject_token_provider=get_user_id_token,
+    subject_token_type=TOKEN_TYPE_ID_TOKEN,
+    requested_token_type=TOKEN_TYPE_ID_JAG,
+    resource="https://hooks.example.com/ahp",
+    token_url="https://idp.example.com/oauth/token",
+)
 ```
 
 ## Server-Side ASGI OAuth Helpers

@@ -52,6 +52,35 @@ oauth = OAuthClientProvider(
 # hooks = Hooks(config, ..., auth=oauth)
 ```
 
+Use the exact audience as `server_url`. The SDK removes only the fragment from the `resource` sent during authorization, exchange and refresh. If `oauth.authorization_metadata` advertises `authorization_response_iss_parameter_supported`, return `AuthorizationCodeResult(code, state, iss)` with the callback's `iss`. A missing or mismatched issuer stops the exchange.
+
+### Keep a rotating refresh alive across request cancellation
+
+The default `OAuthClientProvider` refresh runs inside the HTTP request and writes to `TokenStorage`. For a host-managed grant, use `start_refresh` instead of racing automatic refresh against the same grant. Keep one refresh per leased grant in a session-level AnyIO task group. Pass the selected issuer's trusted metadata and registration. Supply `leased_client_id` when the grant records one. The SDK checks it and any registration in `TokenStorage` against `client_info.client_id` before exchange:
+
+```python
+import anyio
+
+# group and client belong to the session, outside individual request scopes.
+deadline = anyio.current_time() + 30
+
+async def publish(tokens):
+    # Host transaction: check generation and deadline at commit, then replace.
+    return await store.replace_if_current(lease, tokens, deadline=deadline)
+
+owner = oauth.start_refresh(
+    group, client, metadata=metadata, client_info=registration,
+    leased_client_id=lease.client_id,
+    issuer=lease.issuer, resource=lease.resource, refresh_token=lease.refresh_token,
+    deadline=deadline, publish=publish,
+)
+await owner.wait()
+```
+
+`publish` must return `False` if logout or a newer login invalidated the lease. The SDK never writes this result to `TokenStorage`. Each waiter reloads the active grant after `wait()` succeeds. Cancelling a waiter leaves the exchange running. Use `await owner.shutdown()` to cancel unfinished work. If the deadline expires or shutdown interrupts publication after rotation, the user may need to sign in again.
+
+A failed token endpoint response raises `OAuthTokenEndpointError`, a subclass of `OAuthTokenError`. Inspect `status`, `refresh`, `retryable`, `error` and `retry_after` (raw `Retry-After` header). Treat endpoint fields as untrusted. For `refresh_rejected`, prompt for sign-in; for `provider_failed`, apply your retry policy. Refresh failures propagate instead of opening the browser automatically.
+
 ### Client Credentials Example
 
 ```python

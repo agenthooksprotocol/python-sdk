@@ -7,20 +7,22 @@ from __future__ import annotations
 
 import base64
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import inspect
 import ipaddress
 import json
+import math
 import re
 import secrets
 import time
 from typing import Any, Literal, Protocol, runtime_checkable
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import quote_plus, urlencode, urlsplit
 
 import anyio
 import httpx
 
+from .auth import AuthenticationFailure
 from .server.auth import (
     AccessToken as AccessToken,
     BearerAuthMiddleware as BearerAuthMiddleware,
@@ -37,6 +39,43 @@ class OAuthFlowError(Exception):
 
 class OAuthTokenError(OAuthFlowError):
     """Raised when a token endpoint returns an error or invalid token payload."""
+
+
+class OAuthTokenEndpointError(AuthenticationFailure, OAuthTokenError):
+    """Token rejection with untrusted endpoint fields kept out of the message."""
+
+    def __init__(self, response: httpx.Response, *, refresh: bool) -> None:
+        self.status = response.status_code
+        self.retry_after = response.headers.get("retry-after")
+        self.refresh = refresh
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        error = body.get("error") if isinstance(body, dict) else None
+        self.error = error if isinstance(error, str) else None
+        rejected = self.error in {
+            "invalid_request",
+            "invalid_client",
+            "invalid_grant",
+            "unauthorized_client",
+            "unsupported_grant_type",
+            "invalid_scope",
+            "invalid_target",
+            "access_denied",
+        }
+        self.retryable = (
+            not rejected or self.status in (408, 429) or 500 <= self.status < 600
+        )
+        super().__init__(
+            code=(
+                "provider_failed"
+                if self.retryable
+                else "refresh_rejected"
+                if refresh
+                else "access_denied"
+            )
+        )
 
 
 class OAuthRegistrationError(OAuthFlowError):
@@ -333,6 +372,7 @@ class OAuthMetadata:
     revocation_endpoint: str | None = None
     introspection_endpoint: str | None = None
     jwks_uri: str | None = None
+    authorization_response_iss_parameter_supported: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -351,6 +391,7 @@ class OAuthMetadata:
             "revocation_endpoint",
             "introspection_endpoint",
             "jwks_uri",
+            "authorization_response_iss_parameter_supported",
         )
         for name in optional_fields:
             value = getattr(self, name)
@@ -401,6 +442,9 @@ class OAuthMetadata:
             revocation_endpoint=_opt_str("revocation_endpoint"),
             introspection_endpoint=_opt_str("introspection_endpoint"),
             jwks_uri=_opt_str("jwks_uri"),
+            authorization_response_iss_parameter_supported=_opt_bool(
+                "authorization_response_iss_parameter_supported"
+            ),
         )
 
 
@@ -510,11 +554,8 @@ def is_insufficient_scope(headers: Mapping[str, str]) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _canonical_resource_url(url: str) -> str:
-    parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
-    netloc = parsed.netloc.lower()
-    return urlunsplit((scheme, netloc, parsed.path, parsed.query, ""))
+def _resource_indicator(url: str) -> str:
+    return url.partition("#")[0]
 
 
 def _validate_redirect_uri(uri: str) -> str:
@@ -566,9 +607,9 @@ def _as_metadata_discovery_urls(issuer_url: str) -> list[str]:
 
 
 def _validate_prm_resource(server_url: str, prm_resource: str) -> bool:
-    server = urlsplit(_canonical_resource_url(server_url))
-    resource = urlsplit(_canonical_resource_url(prm_resource))
-    if server.scheme != resource.scheme or server.netloc != resource.netloc:
+    server = urlsplit(_resource_indicator(server_url))
+    resource = urlsplit(_resource_indicator(prm_resource))
+    if server.scheme != resource.scheme or server.netloc.lower() != resource.netloc.lower():
         return False
     res_path = resource.path.rstrip("/")
     srv_path = server.path.rstrip("/")
@@ -850,7 +891,7 @@ def _apply_client_auth(
     auth_method: str,
 ) -> None:
     if client_secret and auth_method == "client_secret_basic":
-        raw = f"{client_id}:{client_secret}".encode("utf-8")
+        raw = f"{quote_plus(client_id)}:{quote_plus(client_secret)}".encode("ascii")
         headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
     else:
         form["client_id"] = client_id
@@ -893,10 +934,8 @@ async def _build_token_request_async(
 def _parse_token_response(
     response: httpx.Response, *, fallback_refresh_token: str | None = None
 ) -> OAuthToken:
-    if response.status_code != 200:
-        raise OAuthTokenError(
-            f"Token endpoint returned HTTP {response.status_code}"
-        )
+    if not response.is_success:
+        raise OAuthTokenEndpointError(response, refresh=fallback_refresh_token is not None)
     try:
         data = response.json()
     except ValueError as exc:
@@ -927,6 +966,62 @@ class BearerAuth(httpx.Auth):
     ) -> Generator[httpx.Request, httpx.Response, None]:
         request.headers["Authorization"] = f"Bearer {self._token}"
         yield request
+
+
+async def _refresh_request(
+    endpoint: str,
+    client_info: OAuthClientInformationFull,
+    refresh_token: str,
+    resource: str,
+    scope: str | None,
+    client_auth: ClientAuthHandler | None,
+    allow_private_addresses: bool,
+) -> httpx.Request:
+    form: dict[str, str] = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "resource": resource,
+    }
+    if scope:
+        form["scope"] = scope
+    return await _build_token_request_async(
+        endpoint,
+        form,
+        client_id=client_info.client_id,
+        client_secret=client_info.client_secret,
+        auth_method=client_info.token_endpoint_auth_method,
+        client_auth=client_auth,
+        allow_private_addresses=allow_private_addresses,
+    )
+
+
+class RefreshTask:
+    """Session-owned refresh. Waiters reload the active grant after publication."""
+
+    def __init__(self, deadline: float) -> None:
+        self._scope = anyio.CancelScope(deadline=deadline)
+        self._done = anyio.Event()
+        self._error: Exception | None = OAuthFlowError("Refresh cancelled or deadline expired")
+
+    async def _run(self, exchange: Callable[[], Awaitable[None]]) -> None:
+        try:
+            with self._scope:
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                await exchange()
+                self._error = None
+        except Exception as exc:
+            self._error = exc.with_traceback(None)
+        finally:
+            self._done.set()
+
+    async def wait(self) -> None:
+        await self._done.wait()
+        if self._error is not None:
+            raise self._error.with_traceback(None)
+
+    async def shutdown(self) -> None:
+        self._scope.cancel()
+        await self._done.wait()
 
 
 class OAuthClientProvider(httpx.Auth):
@@ -968,8 +1063,66 @@ class OAuthClientProvider(httpx.Auth):
         self._lock = anyio.Lock()
         self._prm: ProtectedResourceMetadata | None = None
         self._as_metadata: OAuthMetadata | None = None
-        self._resource: str = _canonical_resource_url(server_url)
+        self._resource: str = _resource_indicator(server_url)
         self._token_expiry_time: float | None = None
+
+    @property
+    def authorization_metadata(self) -> OAuthMetadata | None:
+        return self._as_metadata
+
+    def start_refresh(
+        self,
+        group: anyio.abc.TaskGroup,
+        client: httpx.AsyncClient,
+        *,
+        metadata: OAuthMetadata,
+        client_info: OAuthClientInformationFull,
+        issuer: str,
+        resource: str,
+        refresh_token: str,
+        deadline: float,
+        publish: Callable[[OAuthToken], Awaitable[bool]],
+        leased_client_id: str | None = None,
+        scope: str | None = None,
+    ) -> RefreshTask:
+        """Refresh a leased grant without writing to TokenStorage.
+
+        Use a session task group and an absolute AnyIO deadline. The publisher
+        must atomically check the lease and deadline at commit, returning False
+        if a logout or a newer grant invalidated this refresh.
+        """
+        if not math.isfinite(deadline):
+            raise ValueError("Refresh deadline must be finite")
+        if issuer != metadata.issuer or resource != self._resource:
+            raise OAuthFlowError("Refresh grant issuer or resource mismatch")
+        registration = replace(client_info)
+        if leased_client_id and leased_client_id != registration.client_id:
+            raise OAuthFlowError("Refresh grant client ID mismatch")
+        endpoint = metadata.token_endpoint
+        if not endpoint or not refresh_token:
+            raise OAuthFlowError("Missing token endpoint or refresh token")
+
+        async def exchange() -> None:
+            if anyio.current_time() >= deadline:
+                raise OAuthFlowError("Refresh deadline expired")
+            selected = await self.storage.get_client_info()
+            if selected is not None and selected.client_id != registration.client_id:
+                raise OAuthFlowError("Refresh grant client ID mismatch")
+            request = await _refresh_request(
+                endpoint, registration, refresh_token, resource,
+                scope, self.client_auth, self.allow_private_addresses,
+            )
+            response = await client.send(request, auth=None, follow_redirects=False)
+            replacement = _parse_token_response(response, fallback_refresh_token=refresh_token)
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            if anyio.current_time() >= deadline:
+                raise OAuthFlowError("Refresh deadline expired")
+            if not await publish(replacement):
+                raise OAuthFlowError("Refresh grant no longer current")
+
+        owner = RefreshTask(deadline)
+        group.start_soon(owner._run, exchange)
+        return owner
 
     def _record_expiry(self, tokens: OAuthToken) -> None:
         if tokens.expires_in is not None:
@@ -1012,7 +1165,6 @@ class OAuthClientProvider(httpx.Auth):
                             f"PRM resource {prm.resource!r} does not match server_url {self.server_url!r}"
                         )
                     self._prm = prm
-                    self._resource = _canonical_resource_url(prm.resource)
                     return
 
     async def _discover_as_metadata(
@@ -1038,13 +1190,8 @@ class OAuthClientProvider(httpx.Auth):
                     continue
                 if isinstance(data, Mapping):
                     metadata = OAuthMetadata.from_dict(data)
-                    if (
-                        metadata.code_challenge_methods_supported is not None
-                        and "S256" not in metadata.code_challenge_methods_supported
-                    ):
-                        raise OAuthFlowError(
-                            "Authorization server does not support PKCE S256"
-                        )
+                    if metadata.issuer != issuer_url:
+                        raise OAuthFlowError("Authorization server issuer mismatch")
                     self._as_metadata = metadata
                     return
 
@@ -1159,33 +1306,15 @@ class OAuthClientProvider(httpx.Auth):
         client_info = await self.storage.get_client_info()
         if as_meta is None or not as_meta.token_endpoint or client_info is None:
             return
-        form: dict[str, str] = {
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "resource": self._resource,
-        }
-        if scope:
-            form["scope"] = scope
-        token_req = await _build_token_request_async(
-            as_meta.token_endpoint,
-            form,
-            client_id=client_info.client_id,
-            client_secret=client_info.client_secret,
-            auth_method=client_info.token_endpoint_auth_method,
-            client_auth=self.client_auth,
-            allow_private_addresses=self.allow_private_addresses,
+        token_req = await _refresh_request(
+            as_meta.token_endpoint, client_info, refresh_token, self._resource,
+            scope, self.client_auth, self.allow_private_addresses,
         )
         token_resp = yield token_req
         await token_resp.aread()
-        if token_resp.status_code == 200:
-            try:
-                new_tokens = _parse_token_response(
-                    token_resp, fallback_refresh_token=refresh_token
-                )
-            except OAuthTokenError:
-                return
-            await self.storage.set_tokens(new_tokens)
-            self._record_expiry(new_tokens)
+        new_tokens = _parse_token_response(token_resp, fallback_refresh_token=refresh_token)
+        await self.storage.set_tokens(new_tokens)
+        self._record_expiry(new_tokens)
 
     async def _authorize_pkce(
         self, *, scope: str | None = None
@@ -1205,6 +1334,10 @@ class OAuthClientProvider(httpx.Auth):
             raise OAuthFlowError(
                 "Authorization server metadata or client registration incomplete"
             )
+
+        methods = as_meta.code_challenge_methods_supported
+        if methods is not None and "S256" not in methods:
+            raise OAuthFlowError("Authorization server does not support PKCE S256")
 
         redirect_uris = client_info.redirect_uris or self.client_metadata.redirect_uris
         if not redirect_uris:
@@ -1251,6 +1384,8 @@ class OAuthClientProvider(httpx.Auth):
 
         if returned_state is None or not secrets.compare_digest(returned_state, state):
             raise OAuthFlowError("OAuth state parameter mismatch")
+        if as_meta.authorization_response_iss_parameter_supported and returned_iss is None:
+            raise OAuthFlowError("Missing OAuth issuer parameter")
         if returned_iss is not None and returned_iss != as_meta.issuer:
             raise OAuthFlowError("OAuth issuer parameter mismatch")
 
@@ -1421,9 +1556,9 @@ class _BaseTokenEndpointAuth(httpx.Auth):
         self._lock = anyio.Lock()
         self._discovered_token_url: str | None = token_url
         self._discovered_resource: str | None = (
-            _canonical_resource_url(resource)
+            _resource_indicator(resource)
             if resource
-            else (_canonical_resource_url(server_url) if server_url else None)
+            else (_resource_indicator(server_url) if server_url else None)
         )
         self._token_expiry_time: float | None = None
 
@@ -1461,7 +1596,7 @@ class _BaseTokenEndpointAuth(httpx.Auth):
                 if isinstance(data, Mapping):
                     prm = ProtectedResourceMetadata.from_dict(data)
                     if self._discovered_resource is None:
-                        self._discovered_resource = _canonical_resource_url(
+                        self._discovered_resource = _resource_indicator(
                             prm.resource
                         )
                     break
@@ -1485,6 +1620,8 @@ class _BaseTokenEndpointAuth(httpx.Auth):
                     continue
                 if isinstance(data, Mapping):
                     as_meta = OAuthMetadata.from_dict(data)
+                    if as_meta.issuer != issuer_url:
+                        raise OAuthFlowError("Authorization server issuer mismatch")
                     if as_meta.token_endpoint:
                         validate_endpoint_url(
                             as_meta.token_endpoint,
@@ -1900,6 +2037,8 @@ __all__ = [
     "OAuthRegistrationError",
     "OAuthToken",
     "OAuthTokenError",
+    "OAuthTokenEndpointError",
+    "RefreshTask",
     "PrivateKeyJWTOAuthProvider",
     "ProtectedResourceMetadata",
     "TOKEN_EXCHANGE_GRANT_TYPE",

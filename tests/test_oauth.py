@@ -25,6 +25,9 @@ from agenthooksprotocol.oauth import (
     OAuthClientMetadata,
     OAuthClientProvider,
     OAuthFlowError,
+    OAuthMetadata,
+    OAuthTokenEndpointError,
+    OAuthTokenError,
     OAuthToken,
     PrivateKeyJWTOAuthProvider,
     TOKEN_EXCHANGE_GRANT_TYPE,
@@ -56,6 +59,184 @@ def _allow_response(req_id: str = "oauth-req-1") -> dict[str, object]:
             "effects": [{"type": "allow"}],
         },
     }
+
+
+class RefreshTests(unittest.TestCase):
+    def test_session_owned_refresh(self) -> None:
+        async def run() -> None:
+            audience = "https://Hooks.example.com:443/path?tenant=%2F"
+            issuer = "https://issuer.example.com"
+            registration = OAuthClientInformationFull(
+                client_id="https://client.example.com/id",
+                client_secret="secret",
+                token_endpoint_auth_method="client_secret_basic",
+            )
+            metadata = OAuthMetadata(issuer, token_endpoint=issuer + "/token")
+            store = InMemoryTokenStorage()
+            provider = OAuthClientProvider(audience, OAuthClientMetadata([]), store)
+            entered = anyio.Event()
+            release = anyio.Event()
+            published: list[str | None] = []
+            current = True
+            publishing = anyio.Event()
+            pause = False
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                form = parse_qs(request.content.decode())
+                self.assertEqual(form["resource"], [audience])
+                self.assertEqual(form["refresh_token"], ["leased"])
+                self.assertEqual(
+                    base64.b64decode(request.headers["Authorization"][6:]),
+                    b"https%3A%2F%2Fclient.example.com%2Fid:secret",
+                )
+                entered.set()
+                await release.wait()
+                return httpx.Response(
+                    200, json={"access_token": "new", "refresh_token": "rotated"}
+                )
+
+            async def publish(tokens: OAuthToken) -> bool:
+                if pause:
+                    publishing.set()
+                    await anyio.sleep_forever()
+                if not current:
+                    return False
+                published.append(tokens.refresh_token)
+                return True
+
+            async with (
+                httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client,
+                anyio.create_task_group() as group,
+            ):
+
+                def start(
+                    seconds: float = 30,
+                    resource: str = audience,
+                    leased_client_id: str | None = registration.client_id,
+                ):
+                    return provider.start_refresh(
+                        group,
+                        client,
+                        metadata=metadata,
+                        client_info=registration,
+                        leased_client_id=leased_client_id,
+                        issuer=issuer,
+                        resource=resource,
+                        refresh_token="leased",
+                        deadline=anyio.current_time() + seconds,
+                        publish=publish,
+                    )
+
+                with self.assertRaisesRegex(OAuthFlowError, "mismatch"):
+                    start(resource=audience.lower())
+                with self.assertRaisesRegex(OAuthFlowError, "client ID mismatch"):
+                    start(leased_client_id="different-client")
+                await store.set_client_info(OAuthClientInformationFull("other-client"))
+                with self.assertRaisesRegex(OAuthFlowError, "client ID mismatch"):
+                    await start(leased_client_id=None).wait()
+                await store.set_client_info(registration)
+                with self.assertRaisesRegex(OAuthFlowError, "deadline"):
+                    await start(-1).wait()
+                self.assertFalse(entered.is_set())
+                owner = start(leased_client_id=None)
+                await entered.wait()
+                await owner.shutdown()
+                with self.assertRaisesRegex(OAuthFlowError, "cancelled"):
+                    await owner.wait()
+                owner = start()
+                with anyio.CancelScope() as waiter:
+                    waiter.cancel()
+                    await owner.wait()
+                self.assertTrue(waiter.cancelled_caught)
+                release.set()
+                self.assertIsNone(await owner.wait())
+                self.assertIsNone(await owner.wait())
+                pause = True
+                interrupted = start()
+                await publishing.wait()
+                await interrupted.shutdown()
+                pause = False
+                current = False
+                with self.assertRaisesRegex(OAuthFlowError, "no longer current"):
+                    await start().wait()
+                self.assertEqual(published, ["rotated"])
+                self.assertIsNone(await store.get_tokens())
+
+        for backend in ("asyncio", "trio"):
+            anyio.run(run, backend=backend)
+
+    def test_refresh_failures_do_not_open_browser(self) -> None:
+        async def run() -> None:
+            resource = "https://hooks.example.com"
+            issuer = "https://issuer.example.com"
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                if "oauth-protected-resource" in request.url.path:
+                    return httpx.Response(
+                        200,
+                        json={"resource": resource, "authorization_servers": [issuer]},
+                    )
+                if "oauth-authorization-server" in request.url.path:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "issuer": issuer,
+                            "token_endpoint": issuer + "/token",
+                            "authorization_endpoint": issuer + "/authorize",
+                            "code_challenge_methods_supported": ["plain"],
+                        },
+                    )
+                if request.url.path == "/token":
+                    return httpx.Response(
+                        status,
+                        headers={"Retry-After": "15"},
+                        json={
+                            "error": error,
+                            "error_description": "sensitive",
+                        },
+                    )
+                return httpx.Response(401)
+
+            async def redirect(url: str) -> None:
+                self.fail("Unexpected browser authorization")
+
+            async def callback() -> tuple[str, str]:
+                self.fail("Unexpected callback")
+
+            for status, error, retry in [
+                (400, "invalid_grant", False),
+                (429, "invalid_grant", True),
+                (400, "unknown", True),
+                (503, None, True),
+            ]:
+                store = InMemoryTokenStorage(
+                    client_info=OAuthClientInformationFull("cid")
+                )
+                provider = OAuthClientProvider(
+                    resource, OAuthClientMetadata([]), store, redirect, callback
+                )
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler), auth=provider
+                ) as client:
+                    with self.assertRaisesRegex(OAuthFlowError, "S256"):
+                        await client.get(resource)
+                    await store.set_tokens(OAuthToken("old", refresh_token="refresh"))
+                    with self.assertRaises(OAuthTokenEndpointError) as caught:
+                        await client.get(resource)
+                    failure = caught.exception
+                    self.assertIsInstance(failure, OAuthTokenError)
+                    self.assertEqual(
+                        (failure.status, failure.error, failure.retry_after),
+                        (status, error, "15"),
+                    )
+                    self.assertTrue(failure.refresh)
+                    self.assertEqual(failure.retryable, retry)
+                    self.assertEqual(
+                        failure.code, "provider_failed" if retry else "refresh_rejected"
+                    )
+                    self.assertNotIn("sensitive", str(failure))
+
+        anyio.run(run)
 
 
 class OAuthClientProviderTests(unittest.TestCase):
@@ -193,8 +374,9 @@ class OAuthClientProviderTests(unittest.TestCase):
                         return httpx.Response(200, json={"ok": "stepup"})
                 return httpx.Response(404)
 
+            audience = "https://Hooks.example.com/ahp?tenant=%2f&empty="
             provider = OAuthClientProvider(
-                server_url=server_url,
+                server_url=audience + "#fragment",
                 client_metadata=OAuthClientMetadata(
                     redirect_uris=["http://127.0.0.1:8765/callback"],
                     client_name="test-harness",
@@ -215,7 +397,7 @@ class OAuthClientProviderTests(unittest.TestCase):
                 # Verify PKCE S256 challenge matches verifier sent to token endpoint.
                 auth_qs = parse_qs(urlsplit(captured_auth_urls[0]).query)
                 self.assertEqual(auth_qs["code_challenge_method"], ["S256"])
-                self.assertEqual(auth_qs["resource"], [server_url])
+                self.assertEqual(auth_qs["resource"], [audience])
                 self.assertEqual(auth_qs["scope"], ["hooks:read"])
                 verifier = token_requests[0]["code_verifier"][0]
                 expected_challenge = (
@@ -226,13 +408,14 @@ class OAuthClientProviderTests(unittest.TestCase):
                     .decode("ascii")
                 )
                 self.assertEqual(auth_qs["code_challenge"][0], expected_challenge)
-                self.assertEqual(token_requests[0]["resource"], [server_url])
+                self.assertEqual(token_requests[0]["resource"], [audience])
 
                 # 2. Second request gets 401 -> refresh_token grant -> replay
                 r2 = await client.post(server_url, json={"step": 2})
                 self.assertEqual(r2.status_code, 200)
                 self.assertEqual(r2.json(), {"ok": "refreshed"})
                 self.assertEqual(token_requests[1]["grant_type"], ["refresh_token"])
+                self.assertEqual(token_requests[1]["resource"], [audience])
                 self.assertEqual(token_requests[1]["refresh_token"], ["ref-1"])
                 # Fallback refresh_token preserved when server omits it.
                 stored = await storage.get_tokens()
@@ -419,6 +602,9 @@ class OAuthClientProviderTests(unittest.TestCase):
             async def redirect_handler(url: str) -> None:
                 pending_state.append(parse_qs(urlsplit(url).query)["state"][0])
 
+            async def missing_iss_cb() -> tuple[str, str]:
+                return ("code-1", pending_state[-1])
+
             async def wrong_state_cb() -> tuple[str, str | None]:
                 return ("code-1", "wrong-state")
 
@@ -440,6 +626,7 @@ class OAuthClientProviderTests(unittest.TestCase):
                     return httpx.Response(
                         200,
                         json={
+                            "authorization_response_iss_parameter_supported": True,
                             "issuer": issuer,
                             "authorization_endpoint": f"{issuer}/auth",
                             "token_endpoint": f"{issuer}/token",
@@ -447,7 +634,7 @@ class OAuthClientProviderTests(unittest.TestCase):
                     )
                 return httpx.Response(401, headers={"WWW-Authenticate": "Bearer"})
 
-            for cb in (wrong_state_cb, wrong_iss_cb):
+            for cb in (wrong_state_cb, wrong_iss_cb, missing_iss_cb):
                 provider = OAuthClientProvider(
                     server_url=server_url,
                     client_metadata=OAuthClientMetadata(
@@ -465,13 +652,37 @@ class OAuthClientProviderTests(unittest.TestCase):
                 async with httpx.AsyncClient(
                     transport=httpx.MockTransport(handler), auth=provider
                 ) as client:
-                    with self.assertRaises(OAuthFlowError):
+                    with self.assertRaisesRegex(OAuthFlowError, "state|issuer"):
                         await client.get(server_url)
+                    assert provider.authorization_metadata is not None
+                    self.assertTrue(provider.authorization_metadata.to_dict()[
+                        "authorization_response_iss_parameter_supported"
+                    ])
 
         anyio.run(run)
 
 
 class ClientCredentialsAuthTests(unittest.TestCase):
+    def test_non_refresh_rejection(self) -> None:
+        async def run() -> None:
+            def reject(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(400, json={"error": "invalid_client"})
+
+            auth = ClientCredentialsAuth(
+                token_url="https://issuer.example.com/token",
+                client_id="service",
+                client_secret="secret",
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(reject), auth=auth
+            ) as client:
+                with self.assertRaises(OAuthTokenEndpointError) as caught:
+                    await client.get("https://hooks.example.com")
+                self.assertFalse(caught.exception.refresh)
+                self.assertEqual(caught.exception.code, "access_denied")
+
+        anyio.run(run)
+
     def test_direct_token_url_basic_auth_and_reauth_on_401(self) -> None:
         async def run() -> None:
             token_url = "https://auth.example.com/token"

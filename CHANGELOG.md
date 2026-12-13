@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.18.0](https://github.com/agenthooksprotocol/python-sdk/compare/v0.17.0...v0.18.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **oauth:** expose token failures and support host-owned refresh ([#66](https://github.com/agenthooksprotocol/python-sdk/issues/66))
+
+### Features
+
+* **oauth:** expose token failures and support host-owned refresh ([#66](https://github.com/agenthooksprotocol/python-sdk/issues/66)) ([ecdc30d](https://github.com/agenthooksprotocol/python-sdk/commit/ecdc30d98e5b4494bc4ad5fc579d5bab28c46b0d))
+
 ## [0.17.0](https://github.com/agenthooksprotocol/python-sdk/compare/v0.16.0...v0.17.0) (2026-12-12)
 
 
